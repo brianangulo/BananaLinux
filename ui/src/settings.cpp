@@ -716,6 +716,11 @@ namespace banana
 			add(BD, "nds", "Low latency (experimental)", "How soon a press shows on the screens. Experimental.",
 				bds, "kms.lowlat", { "Off", "On" }, { "off", "on" });
 			items.back().hints = { "Frames queued as usual: the steadiest.", "No frame queue: a press shows about two refreshes sooner." };
+			// experimental: BananaDS's core.frame_at_vblank (its docs/SETTINGS.md, melonDS patch 0440): each frame's run
+			// ends where VBlank starts, where DS games read the buttons, so a press shows a frame sooner; read at a game's start
+			add(BD, "nds", "Frames end at VBlank (experimental)", "Each frame starts where the DS reads its buttons, so a press shows a frame sooner. Takes effect when a game starts. Experimental.",
+				bds, "core.frame_at_vblank", { "Off", "On" }, { "off", "on" });
+			items.back().hints = { "Frames run from the top of the screen, as melonDS does.", "A press shows about one frame sooner." };
 			add(BD, "nds", "CPU clock", "How fast the processor runs in DS games.",
 				bds, "cpugov", { "Saves battery", "Always full" }, { "on", "off" });
 			items.back().hints = { "Finds the lowest speed each game runs at full speed, and remembers it.", "Always the top speed. Uses more battery." };
@@ -1294,7 +1299,7 @@ namespace banana
 			// (the two rows main gained since: the RetroAchievements account and Apps in play time)
 			{ "System", { "Language", "Time zone", "Updates", "Second SD card", "Hotkeys", "Instant buttons (experimental)", "Button bounce guard", "First-time setup", "Reset options", "Parental controls", "RetroAchievements account", "Apps in play time", "About", "Credits", "Developer options" } },
 			{ "SuperDrastic", { "Shader", "3D resolution", "CPU clock", "Frame pacing", "Threaded 3D", "Microphone", "Low latency (experimental)", "Hotkeys", "Reset buttons", "Reset DraStic" } },
-			{ "BananaDS", { "Shader", "3D resolution", "CPU clock", "Frame pacing", "Timing", "DS CPU speed", "Microphone", "Mic sensitivity", "Edge marking", "Fog", "Low latency (experimental)", "Hotkeys", "Reset BananaDS" } },
+			{ "BananaDS", { "Shader", "3D resolution", "CPU clock", "Frame pacing", "Timing", "DS CPU speed", "Microphone", "Mic sensitivity", "Edge marking", "Fog", "Low latency (experimental)", "Frames end at VBlank (experimental)", "Hotkeys", "Reset BananaDS" } },
 			{ "Picture & sound", { "Shader", "Screen border", "Picture size", "VSync", "Audio latency", "Integer scaling", "Game Boy colours", "GBC colour correction" } },
 		};
 		auto place = [&](const std::string& section, const std::string& name)
