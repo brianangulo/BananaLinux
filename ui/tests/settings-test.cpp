@@ -76,6 +76,21 @@ int main()
 	expect(value(d, "ra_swap_xy.snes"), "(none)", "SNES: X/Y bogus dropped (no line: off)");
 	expect(settingValid("ra_swap_xy.snes", "on") ? "y" : "n", "y", "ra_swap_xy.<system> is a system's own key");
 
+	// System > Instant buttons and Button bounce guard: a card from before gets them off and 5 ms (pad-input then
+	// leaves the buttons polled); a choice is kept; a value the rows don't have goes back to the default
+	card(d, "wifi = on\n");
+	normalizeSettings(d);
+	expect(value(d, "pad_irq"), "off", "Instant buttons: off on a card from before");
+	expect(value(d, "pad_debounce_ms"), "5", "bounce guard: 5 ms on a card from before");
+	card(d, "pad_irq = on\npad_debounce_ms = 10\n");
+	normalizeSettings(d);
+	expect(value(d, "pad_irq"), "on", "Instant buttons on kept");
+	expect(value(d, "pad_debounce_ms"), "10", "10 ms kept");
+	card(d, "pad_irq = maybe\npad_debounce_ms = 7\n");
+	normalizeSettings(d);
+	expect(value(d, "pad_irq"), "off", "Instant buttons bogus put back");
+	expect(value(d, "pad_debounce_ms"), "5", "bounce guard 7 ms put back to 5");
+
 	// Shader's Display appropriate (#273): kept at the start, as the other looks are; a look it doesn't have is off
 	card(d, "ra_shader = auto\n");
 	normalizeSettings(d);

@@ -31,7 +31,7 @@ define BANANA_LINUX_RGDS_DRIVERS
 	cp $(BANANA_RGDS)/kernel/panel-generic-dsi.c $(LINUX_DIR)/drivers/gpu/drm/panel/
 	grep -q panel-generic-dsi.o $(LINUX_DIR)/drivers/gpu/drm/panel/Makefile || \
 		echo 'obj-$$(CONFIG_DRM_MIPI_DSI) += panel-generic-dsi.o' >> $(LINUX_DIR)/drivers/gpu/drm/panel/Makefile
-	cp $(BANANA_RGDS)/kernel/rocknix-singleadc-joypad.c $(BANANA_RGDS)/kernel/rocknix-joypad.h $(BANANA_RGDS)/kernel/rocknix-joypad-cal.h $(LINUX_DIR)/drivers/input/joystick/
+	cp $(BANANA_RGDS)/kernel/rocknix-singleadc-joypad.c $(BANANA_RGDS)/kernel/rocknix-joypad.h $(BANANA_RGDS)/kernel/rocknix-joypad-cal.h $(BANANA_RGDS)/kernel/rocknix-joypad-debounce.h $(LINUX_DIR)/drivers/input/joystick/
 	grep -q rocknix-singleadc-joypad.o $(LINUX_DIR)/drivers/input/joystick/Makefile || \
 		echo 'obj-$$(CONFIG_INPUT_JOYSTICK) += rocknix-singleadc-joypad.o' >> $(LINUX_DIR)/drivers/input/joystick/Makefile
 	# the IMU (drivers/iio/imu/inv_icm42607): mainline's v7.3 driver, for the v7.2.7 Banana builds

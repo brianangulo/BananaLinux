@@ -1093,6 +1093,14 @@ namespace banana
 		if (!readCredits().empty())
 			add(S, "gear", "Credits", "The people behind this version of BananaOS.", "", "credits", {}, {}, Item::PAGE);
 		add(S, "gear", "Hotkeys", "The buttons that do something everywhere, and in the menu.", "", "hotkeys", {}, {}, Item::PAGE);
+		// experimental: the pad's buttons by interrupt instead of polled (rocknix-singleadc-joypad's button_irq, through
+		// pad-input): polled, a press waits ~4 ms on average and up to ~8 ms for the next check. Everywhere, not only the DS
+		add(S, "gear", "Instant buttons (experimental)", "How soon a press reaches the game, in every emulator and the menu. Experimental.",
+			menu, "pad_irq", { "Off", "On" }, { "off", "on" });
+		items.back().hints = { "Buttons are checked every few milliseconds: the steadiest.", "A press reaches the game the moment it happens. Experimental." };
+		add(S, "gear", "Button bounce guard", "How long a button is ignored after it changes, so one press counts once. Only with Instant buttons on.",
+			menu, "pad_debounce_ms", { "2 ms", "5 ms", "10 ms" }, { "2", "5", "10" });
+		items.back().hints = { "The shortest: a quick double tap still counts twice.", "The default.", "For a button that sometimes presses twice." };
 		// (PR #94, swouapiy) last in System, and there only once unlocked: A seven times on About (settings.conf's
 		// developer); groupEnd leaves it out until then
 		add(S, "gear", "Developer options", "Tools for tracking down problems, such as a recording of what the handheld does.",
@@ -1284,7 +1292,7 @@ namespace banana
 			{ "Network", { "Wi-Fi", "Bluetooth", "File sharing", "Home server", "Network" } },
 			{ "Sleep & power", { "Sleep when idle", "Closing the lid", "Dim when idle", "Power off after sleeping", "Waking up", "LEDs" } },
 			// (the two rows main gained since: the RetroAchievements account and Apps in play time)
-			{ "System", { "Language", "Time zone", "Updates", "Second SD card", "Hotkeys", "First-time setup", "Reset options", "Parental controls", "RetroAchievements account", "Apps in play time", "About", "Credits", "Developer options" } },
+			{ "System", { "Language", "Time zone", "Updates", "Second SD card", "Hotkeys", "Instant buttons (experimental)", "Button bounce guard", "First-time setup", "Reset options", "Parental controls", "RetroAchievements account", "Apps in play time", "About", "Credits", "Developer options" } },
 			{ "SuperDrastic", { "Shader", "3D resolution", "CPU clock", "Frame pacing", "Threaded 3D", "Microphone", "Low latency (experimental)", "Hotkeys", "Reset buttons", "Reset DraStic" } },
 			{ "BananaDS", { "Shader", "3D resolution", "CPU clock", "Frame pacing", "Timing", "DS CPU speed", "Microphone", "Mic sensitivity", "Edge marking", "Fog", "Low latency (experimental)", "Hotkeys", "Reset BananaDS" } },
 			{ "Picture & sound", { "Shader", "Screen border", "Picture size", "VSync", "Audio latency", "Integer scaling", "Game Boy colours", "GBC colour correction" } },
@@ -1705,6 +1713,7 @@ namespace banana
 		if (it.key == "share") spawn("/usr/libexec/banana/share", v == "on" ? "up" : "down");
 		if (it.key == "share_login") spawn("/usr/libexec/banana/share", "restart");	// (nothing when it is off)
 		if (it.key == "sd2_roms") spawn("/usr/libexec/banana/sd2", "scan");
+		if (it.key == "pad_irq" || it.key == "pad_debounce_ms") spawn("/usr/libexec/banana/pad-input", nullptr);	// into the pad's driver now
 	}
 
 	// the subpages: a section with no tile on the groups' grid, opened by A (or RIGHT) on a PAGE row of another
@@ -2014,6 +2023,7 @@ namespace banana
 			spawn("/usr/libexec/banana/ssh", rs["ssh"] == "on" ? "up" : "down");
 			spawn("/usr/libexec/banana/share", rs["share"] == "on" ? "up" : "down");
 			spawn("/usr/libexec/banana/sd2", "scan");
+			spawn("/usr/libexec/banana/pad-input", nullptr);	// Instant buttons back off: the buttons polled again
 			poke("bananad");
 		}
 

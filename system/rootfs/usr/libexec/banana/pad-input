@@ -1,0 +1,47 @@
+#!/bin/sh
+# Settings > System > Instant buttons and Button bounce guard, into the pad's driver (rocknix-singleadc-joypad's sysfs
+# button_irq and button_debounce_us). Polled, a press waits for the next poll: the device tree's 5 ms is two 4 ms ticks
+# at CONFIG_HZ=250, ~4 ms on average and up to ~8 ms. With Instant buttons on, each button's edge interrupt reports a
+# change at once, and the bounce guard then ignores that button for 2, 5 or 10 ms so a bouncing contact counts once.
+# Off by default (experimental): the buttons stay polled, as before. Run by Settings at each change of either row and
+# by rcS at boot.
+#   pad-input
+# PAD_INPUT_SETTINGS, PAD_INPUT_SYSFS and PAD_INPUT_LOG put settings.conf, the driver's directory and the log
+# elsewhere (system/tests/launchers-test.sh)
+S=${PAD_INPUT_SETTINGS:-/data/banana/settings.conf}
+LOG=${PAD_INPUT_LOG:-/data/banana/logs/pad-input.log}
+
+setting() { sed -n "s/^ *$1 *= *//p" "$S" 2>/dev/null | tail -n 1; }
+say() { mkdir -p "${LOG%/*}" 2>/dev/null; echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG" 2>/dev/null; }
+
+# the driver's directory: the platform device with button_irq (named after its device-tree node)
+dir=$PAD_INPUT_SYSFS
+if [ -z "$dir" ]; then
+    for d in /sys/devices/platform/*joypad*; do
+        if [ -e "$d/button_irq" ]; then dir=$d; break; fi
+    done
+fi
+if [ -z "$dir" ] || [ ! -e "$dir/button_irq" ]; then
+    say "no joypad with button_irq (a kernel without Instant buttons): the buttons stay polled"
+    exit 0
+fi
+
+case $(setting pad_debounce_ms) in
+2) us=2000 ;;
+10) us=10000 ;;
+*) us=5000 ;;
+esac
+case $(setting pad_irq) in
+on) irq=1 ;;
+*) irq=0 ;;
+esac
+
+# the bounce guard first: the interrupts start with the lockout Settings chose
+echo "$us" > "$dir/button_debounce_us" 2>/dev/null || say "the bounce guard ($us us) was refused"
+# a kernel whose buttons got no interrupts refuses 1 (ENODEV): they stay polled, said in the log
+if echo "$irq" > "$dir/button_irq" 2>/dev/null; then
+    if [ "$irq" = 1 ]; then say "Instant buttons on, bounce guard $us us"; else say "Instant buttons off: the buttons polled"; fi
+else
+    say "Instant buttons refused (the buttons have no interrupts): they stay polled"
+    exit 1
+fi

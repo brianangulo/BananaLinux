@@ -142,6 +142,9 @@ mark "rcS: bananad ready"
 
 # not needed for the menu's first frame
 (
+    # Settings > System > Instant buttons: the pad's buttons by interrupt, when switched on (the driver starts polled);
+    # the menu may have the pad open already, which the driver allows for
+    grep -q '^ *pad_irq *= *on' /data/banana/settings.conf 2>/dev/null && /usr/libexec/banana/pad-input
     hwclock -s 2>/dev/null
     # the GPU (SuperDrastic's shaders, RetroArch's GLES) and the Wi-Fi: modules, and with no udev nothing loads a
     # module by itself (bananad loads USB devices' drivers as they come)

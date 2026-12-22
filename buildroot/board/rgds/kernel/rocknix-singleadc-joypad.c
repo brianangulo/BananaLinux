@@ -17,6 +17,11 @@
 #include <linux/pwm.h>
 #include "rocknix-joypad.h"
 #include "rocknix-joypad-cal.h"
+#include "rocknix-joypad-debounce.h"
+
+#include <linux/interrupt.h>
+#include <linux/hrtimer.h>
+#include <linux/spinlock.h>
 
 #include <linux/kthread.h>
 #include <linux/tty.h>
@@ -105,6 +110,18 @@ struct bt_gpio {
 	int linux_code;
 	/* prev button value */
 	bool old_value;
+
+	/*
+	 * Interrupt mode (Settings > System > Instant buttons, sysfs button_irq):
+	 * the button's edge interrupt (0: none), the bounce guard's state and
+	 * its lockout timer, under db_lock (the edge and the timer can run on two
+	 * cores at once).
+	 */
+	struct joypad *joypad;
+	int irq;
+	spinlock_t db_lock;
+	struct jp_db db;
+	struct hrtimer lockout;
 };
 
 /* Replicate the calibration and constants from the userland code. */
@@ -258,6 +275,30 @@ struct joypad {
 	/* first open has sampled the rest position, start learning later */
 	bool cal_started;
 	unsigned long cal_learn_after;
+
+	/*
+	 * Interrupt mode for the buttons (the sticks stay polled).  irq_ok: every
+	 * button got its edge interrupt at probe (else only polling is offered).
+	 * irq_mode: chosen through sysfs button_irq.  irq_armed: the interrupts
+	 * are on (irq_mode, btn_open: the device open, and not suspended).
+	 * debounce_us: the bounce guard's lockout (sysfs button_debounce_us).
+	 *
+	 * btn_lock guards those flags and the polled button check, never lock:
+	 * input_event() takes the input device's event_lock, and ff-memless calls
+	 * rumble_play_effect() with event_lock held, which then takes lock.  With
+	 * the buttons' check under lock, a rumble effect starting during a poll
+	 * left each side waiting on the other (the pad dead, the system hung),
+	 * Instant buttons on or off.  So btn_lock is never taken with lock held,
+	 * nor lock with btn_lock held, and rumble never takes btn_lock.
+	 */
+	struct mutex btn_lock;
+	struct input_dev *btn_input;
+	bool irq_ok;
+	bool irq_mode;
+	bool irq_armed;
+	bool btn_open;
+	bool suspended;
+	unsigned int debounce_us;
 };
 
 extern struct input_dev * joypad_input_g;
@@ -434,6 +475,240 @@ static void joypad_gpio_check(struct input_polled_dev *poll_dev)
 	}
 	input_sync(poll_dev->input);
 }
+
+/*----------------------------------------------------------------------------*/
+/*
+ * Interrupt mode for the buttons (Settings > System > Instant buttons).
+ * Polled, a press waited for the next poll: poll-interval 5 is two 4 ms ticks
+ * at CONFIG_HZ=250, ~4 ms on average and up to ~8 ms.  Here each button's
+ * edge interrupt reports the change at once and the bounce guard
+ * (rocknix-joypad-debounce.h) locks the button out for debounce_us, on an
+ * hrtimer: a jiffies timer would round 5 ms up to 8.  The pins are memory-
+ * mapped (Rockchip GPIO never sleeps), so they are read in the hard handler.
+ */
+static ktime_t joypad_lockout_time(struct joypad *joypad)
+{
+	return us_to_ktime(READ_ONCE(joypad->debounce_us));
+}
+
+/* the pin as 0/1; a failed read is the level last reported (no change) */
+static int joypad_button_level(struct bt_gpio *gpio)
+{
+	int value = gpiod_get_value(gpio->desc);
+
+	return value < 0 ? gpio->db.reported : value == 1;
+}
+
+/* an edge, or the arming's first look: report a change at once and lock the button out */
+static void joypad_button_edge(struct bt_gpio *gpio)
+{
+	struct joypad *joypad = gpio->joypad;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gpio->db_lock, flags);
+	if (jp_db_edge(&gpio->db, joypad_button_level(gpio))) {
+		input_event(joypad->btn_input, gpio->report_type, gpio->linux_code, gpio->db.reported);
+		input_sync(joypad->btn_input);
+		hrtimer_start(&gpio->lockout, joypad_lockout_time(joypad), HRTIMER_MODE_REL);
+	}
+	spin_unlock_irqrestore(&gpio->db_lock, flags);
+}
+
+static irqreturn_t joypad_button_irq(int irq, void *data)
+{
+	joypad_button_edge(data);
+	return IRQ_HANDLED;
+}
+
+/*
+ * The lockout ended: the pin is read again, so a release inside the lockout (a
+ * tap shorter than it) is reported now instead of being lost, which would
+ * leave the button held; a change starts the lockout over.
+ */
+static enum hrtimer_restart joypad_lockout_end(struct hrtimer *timer)
+{
+	struct bt_gpio *gpio = container_of(timer, struct bt_gpio, lockout);
+	struct joypad *joypad = gpio->joypad;
+	enum hrtimer_restart ret = HRTIMER_NORESTART;
+	unsigned long flags;
+
+	spin_lock_irqsave(&gpio->db_lock, flags);
+	if (jp_db_lock_end(&gpio->db, joypad_button_level(gpio))) {
+		input_event(joypad->btn_input, gpio->report_type, gpio->linux_code, gpio->db.reported);
+		input_sync(joypad->btn_input);
+		hrtimer_forward_now(timer, joypad_lockout_time(joypad));
+		ret = HRTIMER_RESTART;
+	}
+	spin_unlock_irqrestore(&gpio->db_lock, flags);
+	return ret;
+}
+
+/*
+ * Turn the interrupts on (joypad->btn_lock held): the bounce guard starts from
+ * what was reported last (old_value, kept by polling), the interrupts are
+ * enabled, then each pin is looked at once, so a change between the last poll
+ * and the enable is reported too.
+ */
+static void joypad_irq_arm(struct joypad *joypad)
+{
+	int nbtn;
+
+	if (joypad->irq_armed || !joypad->irq_mode || !joypad->btn_open || joypad->suspended)
+		return;
+	for (nbtn = 0; nbtn < joypad->bt_gpio_count; nbtn++)
+		jp_db_reset(&joypad->gpios[nbtn].db, joypad->gpios[nbtn].old_value);
+	for (nbtn = 0; nbtn < joypad->bt_gpio_count; nbtn++)
+		enable_irq(joypad->gpios[nbtn].irq);
+	joypad->irq_armed = true;
+	for (nbtn = 0; nbtn < joypad->bt_gpio_count; nbtn++)
+		joypad_button_edge(&joypad->gpios[nbtn]);
+}
+
+/*
+ * Turn the interrupts off (joypad->btn_lock held), waiting for a handler or a
+ * lockout that is running; polling then goes on from what the interrupts
+ * reported last, so the switch makes no press or release of its own.
+ */
+static void joypad_irq_disarm(struct joypad *joypad)
+{
+	int nbtn;
+
+	if (!joypad->irq_armed)
+		return;
+	for (nbtn = 0; nbtn < joypad->bt_gpio_count; nbtn++)
+		disable_irq(joypad->gpios[nbtn].irq);
+	for (nbtn = 0; nbtn < joypad->bt_gpio_count; nbtn++) {
+		struct bt_gpio *gpio = &joypad->gpios[nbtn];
+
+		hrtimer_cancel(&gpio->lockout);
+		gpio->old_value = gpio->db.reported;
+		gpio->db.locked = 0;
+	}
+	joypad->irq_armed = false;
+}
+
+/*
+ * Each button's edge interrupt, requested off (IRQF_NO_AUTOEN): enabled only
+ * in interrupt mode.  A button without one, or a pin that can sleep, leaves
+ * irq_ok false and the buttons polled as before.
+ */
+static void joypad_irq_setup(struct device *dev, struct joypad *joypad)
+{
+	int nbtn, error;
+
+	joypad->debounce_us = JP_DB_US_DEFAULT;
+	for (nbtn = 0; nbtn < joypad->bt_gpio_count; nbtn++) {
+		struct bt_gpio *gpio = &joypad->gpios[nbtn];
+
+		gpio->joypad = joypad;
+		spin_lock_init(&gpio->db_lock);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0))
+		hrtimer_setup(&gpio->lockout, joypad_lockout_end, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+#else
+		hrtimer_init(&gpio->lockout, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+		gpio->lockout.function = joypad_lockout_end;
+#endif
+	}
+	for (nbtn = 0; nbtn < joypad->bt_gpio_count; nbtn++) {
+		struct bt_gpio *gpio = &joypad->gpios[nbtn];
+
+		if (gpiod_cansleep(gpio->desc)) {
+			dev_info(dev, "button %s can't be read in an interrupt: buttons stay polled\n", gpio->label);
+			return;
+		}
+		gpio->irq = gpiod_to_irq(gpio->desc);
+		if (gpio->irq <= 0) {
+			dev_info(dev, "button %s has no interrupt (%d): buttons stay polled\n", gpio->label, gpio->irq);
+			gpio->irq = 0;
+			return;
+		}
+		error = devm_request_irq(dev, gpio->irq, joypad_button_irq,
+					 IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING | IRQF_NO_AUTOEN,
+					 gpio->label ? gpio->label : DRV_NAME, gpio);
+		if (error) {
+			dev_info(dev, "button %s's interrupt %d refused (%d): buttons stay polled\n",
+				 gpio->label, gpio->irq, error);
+			gpio->irq = 0;
+			return;
+		}
+	}
+	joypad->irq_ok = joypad->bt_gpio_count > 0;
+}
+
+/*
+ * ATTRIBUTES:
+ *
+ * /sys/devices/platform/rocknix-singleadc-joypad/button_irq [rw]: 1 the buttons
+ *	by interrupt, 0 polled (the default); writing 1 fails with ENODEV when the
+ *	buttons have no interrupts
+ * /sys/devices/platform/rocknix-singleadc-joypad/button_debounce_us [rw]: the
+ *	bounce guard's lockout, 500-20000 us (5000)
+ */
+static ssize_t joypad_store_button_irq(struct device *dev, struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct joypad *joypad = platform_get_drvdata(to_platform_device(dev));
+	bool on;
+	int error = kstrtobool(buf, &on);
+
+	if (error)
+		return error;
+	if (on && !joypad->irq_ok)
+		return -ENODEV;
+	mutex_lock(&joypad->btn_lock);
+	if (on != joypad->irq_mode) {
+		joypad->irq_mode = on;
+		if (on)
+			joypad_irq_arm(joypad);
+		else
+			joypad_irq_disarm(joypad);
+		dev_info(dev, "buttons %s\n", on ? "by interrupt (Instant buttons)" : "polled");
+	}
+	mutex_unlock(&joypad->btn_lock);
+	return count;
+}
+
+static ssize_t joypad_show_button_irq(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct joypad *joypad = platform_get_drvdata(to_platform_device(dev));
+
+	return sprintf(buf, "%d\n", joypad->irq_mode ? 1 : 0);
+}
+
+static ssize_t joypad_store_button_debounce_us(struct device *dev, struct device_attribute *attr,
+					       const char *buf, size_t count)
+{
+	struct joypad *joypad = platform_get_drvdata(to_platform_device(dev));
+	long us;
+	int error = kstrtol(buf, 10, &us);
+
+	if (error)
+		return error;
+	WRITE_ONCE(joypad->debounce_us, jp_db_clamp_us(us));
+	dev_info(dev, "bounce guard %u us\n", joypad->debounce_us);
+	return count;
+}
+
+static ssize_t joypad_show_button_debounce_us(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct joypad *joypad = platform_get_drvdata(to_platform_device(dev));
+
+	return sprintf(buf, "%u\n", READ_ONCE(joypad->debounce_us));
+}
+
+static DEVICE_ATTR(button_irq, S_IWUSR | S_IRUGO, joypad_show_button_irq, joypad_store_button_irq);
+static DEVICE_ATTR(button_debounce_us, S_IWUSR | S_IRUGO,
+		   joypad_show_button_debounce_us, joypad_store_button_debounce_us);
+
+static struct attribute *joypad_button_attrs[] = {
+	&dev_attr_button_irq.attr,
+	&dev_attr_button_debounce_us.attr,
+	NULL,
+};
+
+static struct attribute_group joypad_button_attr_group = {
+	.attrs = joypad_button_attrs,
+};
 
 /*----------------------------------------------------------------------------*/
 static int joypad_stick_required(const struct bt_adc *adc, bool positive)
@@ -684,12 +959,14 @@ static void joypad_poll(struct input_polled_dev *poll_dev)
 			input_report_abs(poll_dev->input, ABS_RX, joypad->miyoo.right_x);
 			input_report_abs(poll_dev->input, ABS_RY, joypad->miyoo.right_y);
 			input_sync(poll_dev->input);
-
-			joypad_gpio_check(poll_dev);
 		} else {
 			joypad_adc_check(poll_dev);
-			joypad_gpio_check(poll_dev);
 		}
+		/* the buttons: polled, unless their interrupts report them (Instant buttons); btn_lock, not lock (see struct joypad) */
+		mutex_lock(&joypad->btn_lock);
+		if (!joypad->irq_armed)
+			joypad_gpio_check(poll_dev);
+		mutex_unlock(&joypad->btn_lock);
 	}
 	if (poll_dev->poll_interval != joypad->poll_interval) {
 		mutex_lock(&joypad->lock);
@@ -753,6 +1030,11 @@ static void joypad_open(struct input_polled_dev *poll_dev)
 	mutex_lock(&joypad->lock);
 	joypad->enable = true;
 	mutex_unlock(&joypad->lock);
+	/* and the buttons' interrupts, in interrupt mode (after lock is let go: see struct joypad) */
+	mutex_lock(&joypad->btn_lock);
+	joypad->btn_open = true;
+	joypad_irq_arm(joypad);
+	mutex_unlock(&joypad->btn_lock);
 }
 
 /*----------------------------------------------------------------------------*/
@@ -765,6 +1047,11 @@ static void joypad_close(struct input_polled_dev *poll_dev)
 		pwm_vibrator_stop(joypad);
 	}
 
+	/* the buttons' interrupts off first: nothing reported to a closed device */
+	mutex_lock(&joypad->btn_lock);
+	joypad->btn_open = false;
+	joypad_irq_disarm(joypad);
+	mutex_unlock(&joypad->btn_lock);
 	/* button report disable */
 	mutex_lock(&joypad->lock);
 	joypad->enable = false;
@@ -1062,6 +1349,7 @@ static int joypad_input_setup(struct device *dev, struct joypad *joypad)
 	poll_dev->close		= joypad_close;
 
 	input = poll_dev->input;
+	joypad->btn_input = input;	/* the buttons' interrupt mode reports here */
 
 	input->name = DRV_NAME;
 
@@ -1549,6 +1837,11 @@ static int __maybe_unused joypad_suspend(struct device *dev)
 	}
 	if (joypad->amux)
 		joypad_amux_select(joypad->amux, -1);
+	/* the buttons' interrupts off while asleep (the pad wakes nothing); polling resumes from what they reported */
+	mutex_lock(&joypad->btn_lock);
+	joypad->suspended = true;
+	joypad_irq_disarm(joypad);
+	mutex_unlock(&joypad->btn_lock);
 	return 0;
 }
 
@@ -1560,6 +1853,11 @@ static int __maybe_unused joypad_resume(struct device *dev)
 		if (joypad->level)
 			 pwm_vibrator_start(joypad);
 	}
+	/* in interrupt mode, back on, each pin looked at once (a button pressed while asleep is reported) */
+	mutex_lock(&joypad->btn_lock);
+	joypad->suspended = false;
+	joypad_irq_arm(joypad);
+	mutex_unlock(&joypad->btn_lock);
 	return 0;
 }
 
@@ -1586,6 +1884,7 @@ static int joypad_probe(struct platform_device *pdev)
 	}
 
 	mutex_init(&joypad->lock);
+	mutex_init(&joypad->btn_lock);
 	platform_set_drvdata(pdev, joypad);
 
 	/* poll input device setup */
@@ -1594,6 +1893,19 @@ static int joypad_probe(struct platform_device *pdev)
 		dev_err(dev, "input setup failed!(err = %d)\n", error);
 		return error;
 	}
+
+	/*
+	 * The buttons' edge interrupts, off until sysfs button_irq turns them on
+	 * (Settings > System > Instant buttons); without them the buttons stay
+	 * polled, and the pad works as before either way.
+	 */
+	joypad_irq_setup(dev, joypad);
+	/* devm: gone with the device, so an unbind leaves no button_irq to write into a freed joypad (and a rebind can add it again) */
+	error = devm_device_add_group(dev, &joypad_button_attr_group);
+	if (error)
+		dev_err(dev, "button sysfs group fail, error: %d\n", error);
+	else
+		dev_info(dev, "buttons polled; interrupts %s\n", joypad->irq_ok ? "available" : "not available");
 
         if (joypad->has_rumble) {
 		/* rumble setup */

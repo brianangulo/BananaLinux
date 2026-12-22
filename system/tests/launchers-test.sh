@@ -1598,5 +1598,28 @@ check "$(gwr "$GWL/roms/GNW_BALL.ZIP")" "0 mame gnw_ball" "run-gw: uppercase MAM
 check "$(gwr "$GWL/roms/Unknown.zip")" "1 " "run-gw: unknown .zip (neither MAME nor .mgw) fails with exit 1"
 check "$(grep -c "MAME doesn't know Unknown" "$GWL/err")" "1" "run-gw: unknown .zip writes error to stderr for banana-ui"
 
+echo "pad-input: Settings > System > Instant buttons and Button bounce guard into the pad driver's sysfs"
+PI=$T/padinput; mkdir -p "$PI/sys"
+# pi <settings.conf lines>: pad-input against a made-up driver directory; prints its exit, button_irq, button_debounce_us
+pi() {
+    printf '%b' "$1" > "$PI/settings.conf"
+    PAD_INPUT_SETTINGS=$PI/settings.conf PAD_INPUT_SYSFS=$PI/sys PAD_INPUT_LOG=$PI/log sh "$L/pad-input"
+    echo "$? $(cat "$PI/sys/button_irq" 2>/dev/null) $(cat "$PI/sys/button_debounce_us" 2>/dev/null)"
+}
+echo 0 > "$PI/sys/button_irq"; echo 5000 > "$PI/sys/button_debounce_us"
+check "$(pi '')" "0 0 5000" "no lines: polled, the 5 ms guard"
+check "$(pi 'pad_irq = on\n')" "0 1 5000" "Instant buttons on: interrupts, 5 ms"
+check "$(pi 'pad_irq = on\npad_debounce_ms = 2\n')" "0 1 2000" "2 ms guard"
+check "$(pi 'pad_irq = on\npad_debounce_ms = 10\n')" "0 1 10000" "10 ms guard"
+check "$(pi 'pad_irq = on\npad_debounce_ms = 7\n')" "0 1 5000" "a value Settings doesn't offer: 5 ms"
+check "$(pi 'pad_irq = off\npad_debounce_ms = 10\n')" "0 0 10000" "off again: polled (the guard still written)"
+check "$(pi 'pad_irq = on\npad_irq = off\n')" "0 0 5000" "the last line wins"
+# a kernel whose buttons have no interrupts refuses 1 (a directory stands in for the refusing file)
+rm -f "$PI/sys/button_irq"; mkdir "$PI/sys/button_irq"; : > "$PI/log"
+check "$(pi 'pad_irq = on\n' | cut -d' ' -f1) $(grep -c 'Instant buttons refused' "$PI/log")" "1 1" "refused: exit 1, said in the log"
+# a kernel without Instant buttons (no button_irq): nothing written, said in the log, not an error
+rm -rf "$PI/sys"; mkdir -p "$PI/sys"; : > "$PI/log"
+check "$(pi 'pad_irq = on\n') $(ls "$PI/sys" | wc -l | tr -d ' ') $(grep -c 'no joypad with button_irq' "$PI/log")" "0   0 1" "no button_irq: left alone"
+
 echo "launchers-test: $passed passed, $failed failed"
 [ $failed = 0 ]

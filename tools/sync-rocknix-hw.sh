@@ -35,6 +35,13 @@ R=$W/r
 # the kernel version ROCKNIX builds for RK3566
 KVER=$(awk '/RK3576\|RK3566\)/{f=1} f&&/PKG_VERSION=/{gsub(/.*="|"/,"");print;exit}' $R/projects/ROCKNIX/packages/linux/package.mk)
 
+# Banana's own kernel files: the joypad driver carries Banana's changes (the stick calibration, Settings > System >
+# Instant buttons), with the headers and host tests they share. Kept over the sync, which would otherwise put
+# ROCKNIX's driver back without them; the new upstream driver is merged by hand (said at the end)
+mkdir -p "$W/banana-kernel"
+for f in rocknix-singleadc-joypad.c rocknix-joypad-cal.h rocknix-joypad-debounce.h stick-cal-test.c debounce-test.c; do
+    if [ -f "$B/kernel/$f" ]; then cp "$B/kernel/$f" "$W/banana-kernel/"; fi
+done
 rm -rf "$B/linux-patches" "$B/dts" "$B/kernel" "$B/uboot-patches"
 mkdir -p "$B/linux-patches" "$B/dts" "$B/kernel" "$B/uboot-patches"
 # ROCKNIX's order for RK3566: mainline, the device's, default, 7.2.6, mainline-rockchip (numbered so Buildroot keeps it)
@@ -79,6 +86,12 @@ cp $R/$D/patches/u-boot-Specific/*.patch "$B/uboot-patches/" 2>/dev/null ||
 git -C "$W" clone -q https://github.com/hackbar/rocknix-joypad j
 git -C "$W/j" checkout -q $JOYPAD_COMMIT
 cp "$W/j/rocknix-singleadc-joypad.c" "$W/j/rocknix-joypad.h" "$B/kernel/"
+KEPT=
+if [ -f "$W/banana-kernel/rocknix-singleadc-joypad.c" ]; then
+    cmp -s "$W/j/rocknix-singleadc-joypad.c" "$W/banana-kernel/rocknix-singleadc-joypad.c" ||
+        KEPT="kept Banana's rocknix-singleadc-joypad.c: compare it with hackbar/rocknix-joypad $JOYPAD_COMMIT's and merge by hand"
+fi
+cp "$W"/banana-kernel/* "$B/kernel/" 2>/dev/null || true
 
 rm -rf "$B/rkbin"; mkdir -p "$B/rkbin"
 for f in $RKBIN_FILES; do
@@ -93,3 +106,4 @@ joypad=$JOYPAD_COMMIT
 rkbin=$RKBIN_COMMIT
 EOF
 echo "synced ROCKNIX $COMMIT: Linux $KVER, $(ls "$B/linux-patches" | wc -l) patches"
+[ -z "$KEPT" ] || echo "$KEPT"

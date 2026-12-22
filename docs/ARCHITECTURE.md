@@ -733,6 +733,21 @@ front porch change within 0.002 Hz of 60 that keeps every number's digit count, 
 when that gains at least 0.005 Hz. The RG DS is left as it is; the RG DS Plus goes from 60.17 Hz to 59.999 Hz
 (with the clock it asks for, 62.77 MHz; the real one decides). Its report: `banana/panel-tune.txt`.
 
+**Buttons.** The 17 buttons are GPIOs read by ROCKNIX's joypad driver (`board/rgds/kernel/rocknix-singleadc-joypad.c`),
+the same node in both handhelds' device trees; the sticks are its ADC, behind an analog mux. It polls them at the
+device tree's `poll-interval = <5>`, which input-polldev turns into two 4 ms ticks at `CONFIG_HZ=250`: a press waits
+~4 ms on average and up to ~8 ms before anything sees it. Settings > System > Instant buttons (experimental, off by
+default; `pad_irq`) moves the buttons to their edge interrupts instead: the first edge of a change is reported at
+once, then the button is locked out for Button bounce guard's 2, 5 or 10 ms (`pad_debounce_ms`, an hrtimer, which a
+jiffies timer would round up to 8 ms) so a bouncing contact counts once, and when the lockout ends the pin is read
+again, so a release inside it (a tap shorter than it) is reported then rather than lost. The logic is
+`rocknix-joypad-debounce.h`, tested on a PC by `debounce-test.c`. The sticks stay polled either way. `pad-input`
+writes the two settings into the driver's sysfs (`button_irq`, `button_debounce_us` under
+`/sys/devices/platform/rocknix-singleadc-joypad`), from Settings at each change and from rcS at boot; with it off,
+or on a kernel whose buttons got no interrupts (which refuses `button_irq = 1` and says so in `logs/pad-input.log`),
+the buttons are polled as before. The interrupts are on only while the pad is open and not asleep. The RG DS
+Plus's BACK key is a separate `adc-keys` node (an ADC, polled every 60 ms) and isn't part of this.
+
 **GPU.** The Mali-G52 through Mesa's Panfrost (`buildroot/package/mesa3d-panfrost`): Mesa 25.0.7 built with Panfrost
 alone, EGL on DRM, OpenGL ES and GBM, and no LLVM. Bifrost's shader compiler is Mesa's own; later Mesa releases
 precompile Panfrost's internal shaders from OpenCL C, so Buildroot's mesa3d would build LLVM and clang for the
@@ -802,4 +817,6 @@ RG DS Plus device trees, its kernel config (Banana's base changes are in `linux-
 merges them in listed order and the OTG fragment overrides `# CONFIG_USB_GADGET is not set` from the base fragment),
 the generic DSI panel
 and joypad drivers (built in via `external.mk`), the input-polldev patch the joypad driver needs, its U-Boot
-patches, and the RK3568 BL31 it boots with. A newer ROCKNIX is one command and a diff.
+patches, and the RK3568 BL31 it boots with. A newer ROCKNIX is one command and a diff. The joypad driver carries
+Banana's changes (the stick calibration, Instant buttons) and the headers and host tests beside it are Banana's own:
+the sync keeps all of them and says when the upstream driver has changed, to merge by hand.

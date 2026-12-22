@@ -54,6 +54,8 @@ namespace banana
 		const char* const LATENCY[] = { "32", "64", "128", nullptr };
 		const char* const LOGIN[] = { "password", "guest", nullptr };
 		const char* const BT_AUDIO[] = { "latency", "quality", nullptr };
+		// System > Button bounce guard: milliseconds a button is ignored after it changes, with Instant buttons (pad-input)
+		const char* const PAD_DEBOUNCE[] = { "2", "5", "10", nullptr };
 		// Nintendo DS > Buttons: L2, R2, L3 and R3's job in both DS emulators (nds-buttons)
 		// Other systems > Per system configurations > a system: L2, R2, L3 and R3 in its RetroArch games (run-retroarch, bananad)
 		const char* const RA_BTN[] = { "game", "ff", "save", "load", "menu", "pause", "screenshot", "companion", "none", nullptr };
@@ -90,6 +92,9 @@ namespace banana
 			// (in the template since Bluetooth audio, but not here: normalizeSettings kept the card's line as an unknown
 			// key and added the template's again at every start, 36 lines of it on the Plus)
 			{ "bt_audio", "latency", ENUM, BT_AUDIO, 0, 0 },
+			// System > Instant buttons (experimental): the pad's buttons by interrupt, off polled (pad-input)
+			{ "pad_irq", "off", ENUM, ON_OFF, 0, 0 },
+			{ "pad_debounce_ms", "5", ENUM, PAD_DEBOUNCE, 0, 0 },
 			{ "quick_resume", "off", ENUM, ON_OFF, 0, 0, true },
 			{ "sd2_roms", "on", ENUM, ON_OFF, 0, 0 },
 			{ "parental", "off", ENUM, ON_OFF, 0, 0 },
