@@ -1,14 +1,15 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Brian Angulo <bangulo219@gmail.com>
 Date: Thu, 24 Dec 2026 01:31:55 -0600
-Subject: [PATCH] Low latency with a shader, and run-ahead (--runahead n)
+Subject: [PATCH] Low latency settings (shader, margin, missed refresh), and
+ run-ahead
 
---lowlat no longer turns itself off with a shader. The shader pass's GPU
-fence is kept until the flip that shows it, and its signal time (the
-sync_file's fence timestamp) gives the time from the frame's end to the
-GPU being done. A decaying maximum of that is added to the budget, and a
-flip that comes late still widens it as before. Implicit sync gives no
-fence: late flips alone.
+--lowlat-shader: low latency stays on with a shader (before, and without
+the option, it stops while one is on). The GPU's pass isn't measured: a
+flip that misses its refresh widens the budget, as for a slow frame.
+--lowlat-margin <ms>: the margin over the frame's own time (3 ms before,
+the default). --lowlat-miss <ms>: what a missed refresh or a late frame
+adds to the budget (2 ms before, the default). Logged at the start.
 
 --runahead n (0-4; BANANAFRONT_RUNAHEAD): each refresh's frame is run
 with its sound and the frontend's per-frame work (RetroAchievements),
@@ -23,32 +24,34 @@ time is logged at quit.
 
 tests/runahead-test.sh: the picture shown is n frames on from the same
 refresh without run-ahead, the sound is the real frames' alone, and a core
-without states turns it off. The null video driver can write each shown
+without states turns it off. tests/lowlat-test.sh: the low latency
+options and their defaults. The null video driver can write each shown
 picture's first pixel (BANANAFRONT_NULL_FIRST), and the test core can
 refuse states (TESTCORE_NO_STATE).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- Makefile               |   1 +
- src/core.c             |  12 ++++-
- src/kms.c              |  39 +++++++++++++-
- src/main.c             | 113 +++++++++++++++++++++++++++++++++++++++--
- src/video.h            |   3 ++
- src/video_null.c       |   7 +++
- tests/runahead-test.sh |  36 +++++++++++++
+ Makefile               |   2 +
+ src/core.c             |  12 +++-
+ src/main.c             | 122 +++++++++++++++++++++++++++++++++++++----
+ src/video_null.c       |   6 ++
+ tests/lowlat-test.sh   |  27 +++++++++
+ tests/runahead-test.sh |  36 ++++++++++++
  tests/testcore.c       |   3 +-
- 8 files changed, 204 insertions(+), 10 deletions(-)
+ 7 files changed, 195 insertions(+), 13 deletions(-)
+ create mode 100644 tests/lowlat-test.sh
  create mode 100644 tests/runahead-test.sh
 
 diff --git a/Makefile b/Makefile
-index 6440cb7..c0c99fa 100644
+index 6440cb7..e5aa4be 100644
 --- a/Makefile
 +++ b/Makefile
-@@ -89,6 +89,7 @@ test: build/host/test_unit build/host/test_cpugov build/host/test_gpufloor build
+@@ -89,6 +89,8 @@ test: build/host/test_unit build/host/test_cpugov build/host/test_gpufloor build
  	./build/host/test_gpufloor
  	ASAN_OPTIONS=detect_leaks=0 BANANA_RNDS_FONTS=$(BANANA_RNDS_FONTS) ./build/host/test_menu_cjk; r=$$?; [ $$r = 0 ] || [ $$r = 77 ]
  	tests/core-test.sh
 +	tests/runahead-test.sh
++	tests/lowlat-test.sh
  	tests/keyboard-test.sh; r=$$?; [ $$r = 0 ] || [ $$r = 77 ]
  
  # the shared companion code: the copies in src/third_party/bcomp follow ~/banana-emu/common/companion
@@ -99,110 +102,24 @@ index 8e25fbd..5ce6e2c 100644
      g_core.set_input_poll(bf_input_poll);
      g_core.set_input_state(bf_input_state);
      g_core.init();
-diff --git a/src/kms.c b/src/kms.c
-index 666cef5..19c07e1 100644
---- a/src/kms.c
-+++ b/src/kms.c
-@@ -19,6 +19,7 @@
- #include <sys/ioctl.h>
- #include <sys/mman.h>
- #include <unistd.h>
-+#include <linux/sync_file.h>
- #include <drm_fourcc.h>
- #include <xf86drm.h>
- #include <xf86drmMode.h>
-@@ -82,8 +83,12 @@ static struct {
-     uint8_t* cpu_src;  // !hw: the core's picture, scaled into the buffer at commit
-     int cpu_pitch;
-     double last_flip;
-+    // the shader pass of the commit in flight: its GPU fence (a copy, kept until the flip) and when the GPU finished
-+    // the last shown one (bf_now_ms clock; 0: not known), for low latency's budget (main.c)
-+    int gpu_fence;
-+    double gpu_done;
- } K = { .fd = -1, .shown = -1, .pending = -1, .drawing = -1, .canvas_shown = -1, .out_shown = -1, .out_pending = -1,
--        .ov_pub = -1, .ov_scan = -1, .ov_prev = -1 };
-+        .ov_pub = -1, .ov_scan = -1, .ov_prev = -1, .gpu_fence = -1 };
- 
- static uint32_t prop(uint32_t obj, uint32_t type, const char* name)
- {
-@@ -563,7 +568,12 @@ bool bf_video_commit(bool dupe)
-                             (int)K.out[o].w, (int)K.out[o].h, (int)K.out[o].pitch, K.gen + (uint64_t)o + 101, !K.p_infence && !implicit_sync)) {
-                 bf_log("kms: the shader failed: off");
-                 K.shader = false;
--            } else if (K.p_infence && !implicit_sync) fence = shader_fence();
-+            } else if (K.p_infence && !implicit_sync) {
-+                fence = shader_fence();
-+                // (kept to read when the pass ended once the flip is in: low latency counts it in its budget)
-+                if (K.gpu_fence >= 0) close(K.gpu_fence);
-+                K.gpu_fence = fence >= 0 ? dup(fence) : -1;
-+            }
-             else if (implicit_sync) shader_flush();  // (the display waits on the buffer's own fences: dma-buf implicit sync)
-         }
-         K.out_pending = o;
-@@ -590,9 +600,32 @@ bool bf_video_commit(bool dupe)
-     return true;
- }
- 
-+// when a sync_file's fences signalled (the latest of them), bf_now_ms clock; 0 if it hasn't or the kernel doesn't say.
-+// The dma-fence timestamps are ktime_get(), CLOCK_MONOTONIC as bf_now_ms.
-+static double fence_done_ms(int fd)
-+{
-+    struct sync_fence_info fi[4];
-+    struct sync_file_info info;
-+    memset(fi, 0, sizeof fi);
-+    memset(&info, 0, sizeof info);
-+    info.num_fences = 4;
-+    info.sync_fence_info = (uint64_t)(uintptr_t)fi;
-+    if (ioctl(fd, SYNC_IOC_FILE_INFO, &info) < 0 || info.status != 1) return 0;
-+    uint64_t ts = 0;
-+    for (unsigned i = 0; i < info.num_fences && i < 4; i++)
-+        if (fi[i].timestamp_ns > ts) ts = fi[i].timestamp_ns;
-+    return ts / 1e6;
-+}
-+
- static void on_flip(int fd, unsigned seq, unsigned sec, unsigned usec, void* data)
- {
-     (void)fd; (void)seq; (void)sec; (void)usec; (void)data;
-+    // the shown frame's shader pass: when its GPU work ended (the display waited for that fence before the latch)
-+    if (K.gpu_fence >= 0 && K.out_pending >= 0) {
-+        K.gpu_done = fence_done_ms(K.gpu_fence);
-+        close(K.gpu_fence);
-+        K.gpu_fence = -1;
-+    }
-     K.shown = K.pending;
-     K.pending = -1;
-     if (K.out_pending >= 0) { K.out_shown = K.out_pending; K.out_pending = -1; }
-@@ -608,6 +641,7 @@ void bf_video_events(void)
- bool bf_video_flip_pending(void) { return K.pending >= 0; }
- int bf_video_fd(void) { return K.fd; }
- double bf_video_last_flip_ms(void) { return K.last_flip; }
-+double bf_video_gpu_done_ms(void) { const double t = K.gpu_done; K.gpu_done = 0; return t; }
- 
- double bf_video_refresh(void)
- {
-@@ -812,6 +846,7 @@ void bf_video_close(void)
- {
-     if (K.fd < 0) return;
-     while (K.pending >= 0) bf_video_events();
-+    if (K.gpu_fence >= 0) { close(K.gpu_fence); K.gpu_fence = -1; }
-     // the panel's own mode back (bf_video_match_rate), before the lease goes back to banana-ui, which only flips
-     if (K.mode0_blob && K.mode0.vtotal) {
-         drmModeAtomicReq* r = drmModeAtomicAlloc();
 diff --git a/src/main.c b/src/main.c
-index d839c4c..dac6221 100644
+index d839c4c..ef81e9f 100644
 --- a/src/main.c
 +++ b/src/main.c
-@@ -19,6 +19,9 @@
+@@ -19,6 +19,12 @@
  //     --stats <file>        a line of numbers every 10 s, and a summary at the end
  //     --shader <name>       a GPU shader pass (<name>.frag in DSFLIP_SHADER_DIR: zfast-lcd, zfast-crt, sharp-bilinear...)
  //     --lowlat              each frame started as late as it can be (fresher input): the frame delay found by itself
-+//                           (with a shader too: the GPU pass's time, from its fence, is in the budget)
++//     --lowlat-shader       low latency with a shader too (off: low latency stops while a shader is on). The GPU's
++//                           pass isn't measured: a flip that misses its refresh widens the budget (--lowlat-miss)
++//     --lowlat-margin <ms>  low latency's margin over the frame's own time (default 3)
++//     --lowlat-miss <ms>    what a missed refresh adds to low latency's budget (default 2)
 +//     --runahead <n>        run-ahead: each refresh, n frames more run with the same buttons and undone (a state
 +//                           saved and loaded): the picture shown is n frames ahead, the game's own lag n frames less
  //     --border <png> --border-rect x,y,w,h   the screen border (panel-sized PNG with a hole) and the picture's place
  //     --cpugov              BananaFront's own clock governor (cpugov.c) instead of the system's profile
  #define _GNU_SOURCE
-@@ -53,6 +56,8 @@ __attribute__((weak)) bool bf_menu_run_pending(void) { return false; }
+@@ -53,6 +59,8 @@ __attribute__((weak)) bool bf_menu_run_pending(void) { return false; }
  extern const char* bf_env_system_dir;
  extern const char* bf_env_save_dir;
  extern bool bf_env_fastforward;
@@ -211,24 +128,36 @@ index d839c4c..dac6221 100644
  
  static struct {
      const char* core;
-@@ -69,6 +74,7 @@ static struct {
+@@ -68,7 +76,9 @@ static struct {
+     int audio_ms;
      int screen;
      enum bf_scale scale;
-     bool resume_load, resume_save, cpugov, lowlat;
+-    bool resume_load, resume_save, cpugov, lowlat;
++    bool resume_load, resume_save, cpugov, lowlat, lowlat_shader;
++    double lowlat_margin, lowlat_miss;
 +    int runahead;
      const char* shader;
      const char* border;
      int brect[4];
-@@ -619,7 +625,7 @@ static bool parse_args(int argc, char** argv)
+@@ -619,7 +629,7 @@ static bool parse_args(int argc, char** argv)
          { "system", 1, 0, 's' }, { "saves", 1, 0, 'S' }, { "save-dir", 1, 0, 'D' }, { "states", 1, 0, 'T' },
          { "shots", 1, 0, 'P' }, { "bios", 1, 0, 'B' }, { "config", 1, 0, 'C' }, { "screen", 1, 0, 'n' },
          { "scale", 1, 0, 'z' }, { "audio-device", 1, 0, 'a' }, { "audio-latency", 1, 0, 'l' },
 -        { "resume-load", 0, 0, 'r' }, { "cpugov", 0, 0, 'g' }, { "lowlat", 0, 0, 'L' }, { "shader", 1, 0, 'H' }, { "border", 1, 0, 'O' }, { "border-rect", 1, 0, 'Q' }, { "resume-save", 0, 0, 'R' }, { "frames", 1, 0, 'f' }, { "stats", 1, 0, 'x' },
-+        { "resume-load", 0, 0, 'r' }, { "cpugov", 0, 0, 'g' }, { "lowlat", 0, 0, 'L' }, { "shader", 1, 0, 'H' }, { "border", 1, 0, 'O' }, { "border-rect", 1, 0, 'Q' }, { "resume-save", 0, 0, 'R' }, { "frames", 1, 0, 'f' }, { "stats", 1, 0, 'x' }, { "runahead", 1, 0, 'N' },
++        { "resume-load", 0, 0, 'r' }, { "cpugov", 0, 0, 'g' }, { "lowlat", 0, 0, 'L' }, { "shader", 1, 0, 'H' }, { "border", 1, 0, 'O' }, { "border-rect", 1, 0, 'Q' }, { "resume-save", 0, 0, 'R' }, { "frames", 1, 0, 'f' }, { "stats", 1, 0, 'x' }, { "runahead", 1, 0, 'N' }, { "lowlat-shader", 0, 0, 'V' }, { "lowlat-margin", 1, 0, 'M' }, { "lowlat-miss", 1, 0, 'W' },
          { "help", 0, 0, 'h' }, { 0, 0, 0, 0 } };
      int c;
      while ((c = getopt_long(argc, argv, "", o, NULL)) != -1) {
-@@ -644,6 +650,7 @@ static bool parse_args(int argc, char** argv)
+@@ -638,12 +648,16 @@ static bool parse_args(int argc, char** argv)
+         case 'r': A.resume_load = true; break;
+         case 'g': A.cpugov = true; break;
+         case 'L': A.lowlat = true; break;
++        case 'V': A.lowlat_shader = true; break;
++        case 'M': A.lowlat_margin = atof(optarg); break;
++        case 'W': A.lowlat_miss = atof(optarg); break;
+         case 'H': A.shader = optarg; break;
+         case 'O': A.border = optarg; break;
+         case 'Q': sscanf(optarg, "%d,%d,%d,%d", &A.brect[0], &A.brect[1], &A.brect[2], &A.brect[3]); break;
          case 'R': A.resume_save = true; break;
          case 'f': A.frames = atol(optarg); break;
          case 'x': A.stats = optarg; break;
@@ -236,7 +165,7 @@ index d839c4c..dac6221 100644
          default: usage(); return false;
          }
      }
-@@ -665,6 +672,77 @@ static bool catchup_fits(double refresh, double frame_ms)
+@@ -665,6 +679,77 @@ static bool catchup_fits(double refresh, double frame_ms)
      return start_next + frame_ms + 1.5 < next_vbl + p;
  }
  
@@ -314,54 +243,43 @@ index d839c4c..dac6221 100644
  int main(int argc, char** argv)
  {
      if (!parse_args(argc, argv)) return 2;
-@@ -715,6 +793,9 @@ int main(int argc, char** argv)
+@@ -715,6 +800,14 @@ int main(int argc, char** argv)
      bf_audio_set_rate(g_core.av.timing.sample_rate, fps, refresh, locked);
      bf_input_open(on_button);
      if (getenv("BANANAFRONT_LOWLAT") && atoi(getenv("BANANAFRONT_LOWLAT"))) A.lowlat = true;
 +    if (getenv("BANANAFRONT_RUNAHEAD")) A.runahead = atoi(getenv("BANANAFRONT_RUNAHEAD"));
++    // (low latency's margin and missed-refresh step: 3 and 2 ms by default, as before they were settings)
++    if (!(A.lowlat_margin > 0 && A.lowlat_margin <= 10)) A.lowlat_margin = 3.0;
++    if (!(A.lowlat_miss > 0 && A.lowlat_miss <= 10)) A.lowlat_miss = 2.0;
++    if (A.lowlat) bf_log("low latency: margin %.1f ms, %.1f ms more per missed refresh, %s with a shader", A.lowlat_margin,
++                         A.lowlat_miss, A.lowlat_shader ? "on" : "off");
 +    ra_n = A.runahead < 0 ? 0 : A.runahead > 4 ? 4 : A.runahead;
 +    if (ra_n) bf_log("run-ahead: %d frame%s (a state of %zu bytes)", ra_n, ra_n == 1 ? "" : "s", g_core.serialize_size());
      if (A.cpugov || (getenv("BANANAFRONT_CPUGOV") && atoi(getenv("BANANAFRONT_CPUGOV")))) bf_cpugov_start(g_paths.game, refresh);
      else if (!getenv("BANANAFRONT_FLOOR") || atoi(getenv("BANANAFRONT_FLOOR"))) bf_cpugov_start_floor(refresh);  // (the default)
  
-@@ -743,6 +824,9 @@ int main(int argc, char** argv)
-     double owed_since = 0;
-     int last_frame_late = 0;  // (the last frame missed its refresh itself: not the GPU's doing)
-     double last_frame_ms = 1000.0 / refresh;  // a core frame's time, smoothed
-+    // --lowlat with a shader: from a frame's end to its GPU pass done (the commit, the pass's submission, the GPU),
-+    // a decaying maximum the budget adds; frame_end: the committed frame's end, for the flip that shows it
-+    double ll_gpu = 0, frame_end = 0;
-     // fast-forward: how much of a refresh the frames may take before the commit. 80 % with no shader; with one, the GPU's
-     // pass comes after the commit and before the latch, and at 80 % it missed every refresh (flips at 30 Hz: RG DS
-     // sharp-bilinear 220 fps fast-forward vs 780 without; tester, 0.5.1 dev). So it adapts: a flip a refresh late takes
-@@ -764,8 +848,9 @@ int main(int argc, char** argv)
+@@ -764,8 +857,9 @@ int main(int argc, char** argv)
          // low latency (--lowlat): the frame starts as late as it can and still make the next refresh, so the
          // buttons it reads are that much fresher (RetroArch's frame delay, set by itself from the frames' times)
          int timeout = can_run ? 0 : (paused ? 50 : 100);
 -        // (with a shader the GPU's pass sits between the frame and the flip, unseen by the frame's own time: off)
 -        const bool ll = A.lowlat && !ff && !bf_video_shader_name()[0] && !owed;
-+        // (with a shader the GPU's pass sits between the frame and the flip: its time, from its fence, is in the
-+        // budget (ll_gpu), and a flip that comes late widens it, as for a slow frame)
-+        const bool ll = A.lowlat && !ff && !owed;
++        // (with a shader the GPU's pass sits between the frame and the flip, unseen by the frame's own time: off,
++        // unless --lowlat-shader, where only the flips that miss their refresh widen the budget for it)
++        const bool ll = A.lowlat && !ff && !owed && (A.lowlat_shader || !bf_video_shader_name()[0]);
          if (can_run && ll) {
              const double wake = bf_video_last_flip_ms() + 1000.0 / refresh - ll_budget;
              const double now = bf_now_ms();
-@@ -778,6 +863,14 @@ int main(int argc, char** argv)
-             if (vfd >= 0 && (pf[0].revents & POLLIN)) {
-                 bf_video_events();
-                 const double t = bf_video_last_flip_ms();
-+                {
-+                    const double gd = bf_video_gpu_done_ms();
-+                    if (gd > frame_end && frame_end > 0 && gd - frame_end < 1000.0 / refresh) {
-+                        const double g = gd - frame_end;
-+                        if (g > ll_gpu) ll_gpu = g;
-+                        else ll_gpu -= (ll_gpu - g) * 0.01;
-+                    }
-+                }
-                 if (S.flip_prev > 0 && t - S.flip_prev < 100) { S.flip_sum += t - S.flip_prev; S.flip_n++; }
-                 // a refresh (or two) went by with no new frame (a slow frame): those frames are owed and run in the
-                 // next refresh, only the last shown, so the game keeps its speed and the sound its flow (with one
-@@ -870,7 +963,10 @@ int main(int argc, char** argv)
+@@ -790,7 +884,7 @@ int main(int argc, char** argv)
+                 // low latency: a flip that came a refresh late (the commit missed its vblank: a slow frame, the
+                 // GPU's shader pass) widens the budget at once, whatever the frame's own time said
+                 if (A.lowlat && !ff && S.flip_prev > 0 && t - S.flip_prev > 1500.0 / refresh && t - S.flip_prev < 100) {
+-                    ll_budget += 2.0;
++                    ll_budget += A.lowlat_miss;
+                     if (ll_budget > 1000.0 / refresh - 1.0) ll_budget = 1000.0 / refresh - 1.0;
+                     S.missed++;
+                 }
+@@ -870,7 +964,10 @@ int main(int argc, char** argv)
              nrun = 0;
              do { g_core.run(); frontend_core_frame(); nrun++; } while (bf_now_ms() - t0 < budget && nrun < 16);
          } else
@@ -373,7 +291,7 @@ index d839c4c..dac6221 100644
          const double t1 = bf_now_ms();
          frames_run += nrun;
          S.frames += nrun;
-@@ -881,6 +977,7 @@ int main(int argc, char** argv)
+@@ -881,16 +978,17 @@ int main(int argc, char** argv)
          const bool late = since_flip > 1000.0 / refresh && since_flip < 100;
          if (late) S.late++;
          last_frame_late = late;
@@ -381,25 +299,21 @@ index d839c4c..dac6221 100644
          // the input's age when the picture starts to show: from the read to the next refresh
          if (bf_video_last_flip_ms() > 0) {
              S.lat_sum += bf_video_last_flip_ms() + 1000.0 / refresh * (late ? 2 : 1) - input_at;
-@@ -890,7 +987,8 @@ int main(int argc, char** argv)
-             // the budget: the slowest recent frame and 3 ms for the commit to land before the panel latches it;
-             // a late frame adds 2 ms at once, and it shrinks back slowly
-             if (late) ll_budget += 2.0;
+             S.lat_n++;
+         }
+         if (A.lowlat && !ff) {
+-            // the budget: the slowest recent frame and 3 ms for the commit to land before the panel latches it;
+-            // a late frame adds 2 ms at once, and it shrinks back slowly
+-            if (late) ll_budget += 2.0;
 -            const double want = (t1 - t0) * 1.3 + 3.0;
-+            if (!bf_video_shader_name()[0]) ll_gpu = 0;  // (Quick settings can switch the shader off)
-+            const double want = (t1 - t0) * 1.3 + 3.0 + ll_gpu * 1.2;
++            // the budget: the slowest recent frame and the margin (--lowlat-margin, 3 ms) for the commit to land
++            // before the panel latches it; a late frame adds --lowlat-miss (2 ms) at once, and it shrinks back slowly
++            if (late) ll_budget += A.lowlat_miss;
++            const double want = (t1 - t0) * 1.3 + A.lowlat_margin;
              if (want > ll_budget) ll_budget = want;
              else ll_budget -= (ll_budget - want) * 0.01;
              const double cap = 1000.0 / refresh - 1.0;
-@@ -918,6 +1016,7 @@ int main(int argc, char** argv)
-         // the flip event asks for the next frame; a commit that failed (a lease taken back?) waits a refresh instead
-         const double tc = bf_now_ms();
-         want_frame = !bf_video_commit(!frame_new);
-+        if (!want_frame) frame_end = t1;
-         S.commit_ms += bf_now_ms() - tc;
-         S.fe_ms += bf_now_ms() - tf;
-         if (want_frame) usleep((useconds_t)(1e6 / refresh));
-@@ -939,6 +1038,10 @@ int main(int argc, char** argv)
+@@ -939,6 +1037,10 @@ int main(int argc, char** argv)
      bf_audio_close();
      bf_video_close();
      bf_core_close();
@@ -410,22 +324,8 @@ index d839c4c..dac6221 100644
      bf_log("quit after %llu frames", (unsigned long long)frames_run);
      return 0;
  }
-diff --git a/src/video.h b/src/video.h
-index 748bfb3..026ee09 100644
---- a/src/video.h
-+++ b/src/video.h
-@@ -27,6 +27,9 @@ int bf_video_size(int* w, int* h);  // the panel
- // the last frame shown, as XRGB8888 (for thumbnails, screenshots): malloc'd, w x h; NULL if none
- uint32_t* bf_video_grab(int* w, int* h);
- double bf_video_last_flip_ms(void);  // when the last flip happened (bf_now_ms clock)
-+// when the GPU finished the shader pass of the frame the last flip showed (bf_now_ms clock), once; 0: no shader pass,
-+// or no fence to tell (implicit sync): low latency then goes by late flips alone
-+double bf_video_gpu_done_ms(void);
- // the in-game menu's canvas (a panel-sized XRGB8888 buffer on the panel instead of the game; -1 none)
- int bf_video_canvas(uint32_t** px, int* pitch, int* w, int* h);
- void bf_video_canvas_show(int k);
 diff --git a/src/video_null.c b/src/video_null.c
-index c4d936f..813df41 100644
+index c4d936f..9e999ce 100644
 --- a/src/video_null.c
 +++ b/src/video_null.c
 @@ -55,6 +55,12 @@ bool bf_video_commit(bool dupe)
@@ -441,14 +341,39 @@ index c4d936f..813df41 100644
      }
      frames++;
      pending = true;
-@@ -63,6 +69,7 @@ bool bf_video_commit(bool dupe)
- }
- 
- bool bf_video_flip_pending(void) { return pending; }
-+double bf_video_gpu_done_ms(void) { return 0; }  // (no GPU)
- int bf_video_fd(void) { return tfd; }
- void bf_video_events(void)
- {
+diff --git a/tests/lowlat-test.sh b/tests/lowlat-test.sh
+new file mode 100644
+index 0000000..eef5786
+--- /dev/null
++++ b/tests/lowlat-test.sh
+@@ -0,0 +1,27 @@
++#!/bin/bash
++# lowlat-test.sh: low latency's settings read (--lowlat-shader, --lowlat-margin, --lowlat-miss), their defaults (off,
++# 3 ms, 2 ms), and an odd value back to the default; the game runs with them. With tests/testcore.c (make test).
++set -u
++cd "$(dirname "$0")/.."
++T=$(mktemp -d "${TMPDIR:-/tmp}/bf-ll.XXXXXX"); trap 'rm -rf "$T"' EXIT
++echo x > "$T/game.tst"
++f=0
++run() {  # run <name> <args...>: 60 frames at 60 Hz
++    local n=$1; shift
++    BANANAFRONT_NULL_HZ=60 ASAN_OPTIONS=detect_leaks=0 BANANAFRONT_INPUT=/dev/null ./build/host/bananafront --saves "$T/s" \
++        --states "$T/st" --shots "$T/sh" --config "$T/c" --frames 60 "$@" build/host/testcore.so "$T/game.tst" \
++        < /dev/null > /dev/null 2> "$T/$n.err"
++}
++want() {  # want <name> <log line> <what>
++    if grep -qF "$2" "$T/$1.err" && grep -q "quit after 60 frames" "$T/$1.err"; then echo "ok   $3"
++    else echo "FAIL $3: $(grep -E 'low latency|quit after' "$T/$1.err")"; f=1; fi
++}
++run def --lowlat
++want def "low latency: margin 3.0 ms, 2.0 ms more per missed refresh, off with a shader" "defaults: 3 ms, 2 ms, off with a shader"
++run set --lowlat --lowlat-shader --lowlat-margin 1 --lowlat-miss 1
++want set "low latency: margin 1.0 ms, 1.0 ms more per missed refresh, on with a shader" "set: 1 ms, 1 ms, on with a shader"
++run odd --lowlat --lowlat-margin 0 --lowlat-miss x
++want odd "low latency: margin 3.0 ms, 2.0 ms more per missed refresh" "odd values: the defaults"
++run off
++grep -q "low latency:" "$T/off.err" && { echo "FAIL without --lowlat: said anyway"; f=1; } || echo "ok   without --lowlat: nothing"
++exit $f
 diff --git a/tests/runahead-test.sh b/tests/runahead-test.sh
 new file mode 100644
 index 0000000..93fdfb2

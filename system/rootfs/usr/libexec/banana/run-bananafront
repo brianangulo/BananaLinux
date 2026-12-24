@@ -103,8 +103,21 @@ full) set -- --scale stretch "$@" ;;
 esac
 # low latency: each frame started as late as it still makes its refresh (BananaFront measures its own frames), the
 # buttons read that much later: GBC 16.7 -> 7.5 ms from the read to the picture (bananafront_lowlat, on by default).
-# With a shader too: the GPU pass's time, from its fence, is in BananaFront's budget
-[ "${BANANAFRONT_LOWLAT_SET:-$(setting bananafront_lowlat)}" != off ] && set -- --lowlat "$@"
+# Settings > Other systems: Low latency with a shader (bananafront_lowlat_shader: on keeps it on while a shader is,
+# a missed refresh widening the budget for the GPU's pass), Low latency margin (bananafront_lowlat_margin: 1, 2 or
+# 3 ms over the frame's own time) and Missed frame margin (bananafront_lowlat_miss: 1 or 2 ms more per miss)
+lowlat_args() {
+    [ "${BANANAFRONT_LOWLAT_SET:-$(setting bananafront_lowlat)}" != off ] || return 0
+    printf '%s\n' --lowlat
+    [ "$(setting bananafront_lowlat_shader)" = off ] || printf '%s\n' --lowlat-shader
+    m=$(setting bananafront_lowlat_margin)
+    case $m in 1|2|3) printf '%s\n' --lowlat-margin "$m" ;; esac
+    m=$(setting bananafront_lowlat_miss)
+    case $m in 1|2) printf '%s\n' --lowlat-miss "$m" ;; esac
+}
+# (one word a line, none with a space: unquoted, word splitting gives them back)
+# shellcheck disable=SC2046
+set -- $(lowlat_args) "$@"
 # BananaFront's own clock governor (the lowest clock that keeps every frame on time, per game): bananafront_cpugov
 [ "$(setting bananafront_cpugov)" = on ] && set -- --cpugov "$@"
 # Settings > Other systems > Run-ahead (bananafront_runahead, the system's own bananafront_runahead.<system>, the

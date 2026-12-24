@@ -795,6 +795,19 @@ namespace banana
 		add(O, "gamepad", "Frontend", "What runs the systems other than the DS, N64 and PlayStation.",
 			menu, "ra_frontend", { "Auto", "BananaFront", "RetroArch" }, { "auto", "bananafront", "retroarch" });
 		items.back().hints = { "BananaFront for the systems tested on it, RetroArch for the rest.", "BananaOS's own: lighter on the battery and quicker to start, with RetroArch's saves and settings.", "Always RetroArch, with its own menu and Core Downloader." };
+		// (BananaFront's low latency: run-bananafront's --lowlat, --lowlat-shader, --lowlat-margin, --lowlat-miss)
+		add(O, "gamepad", "Low latency", "Reads your buttons as late as each frame allows, so the game answers sooner. BananaFront's games only.",
+			menu, "bananafront_lowlat", { "On", "Off" }, { "on", "off" });
+		items.back().hints = { "Each frame starts as late as it can and still makes the screen's refresh.", "Each frame starts right after the last one is shown." };
+		add(O, "picture", "Low latency with a shader", "Whether Low latency stays on while a shader is on.",
+			menu, "bananafront_lowlat_shader", { "On", "Off" }, { "on", "off" });
+		items.back().hints = { "It stays on. A frame that misses the screen's refresh gives the shader more time from then on.", "Low latency stops while a shader is on." };
+		add(O, "gamepad", "Low latency margin", "Time kept free before the screen's refresh, over what the frame itself takes.",
+			menu, "bananafront_lowlat_margin", { "1 ms", "2 ms", "3 ms" }, { "1", "2", "3" });
+		items.back().hints = { "The buttons read latest. A busy frame can miss its refresh.", "In between.", "The safest: frames rarely miss their refresh." };
+		add(O, "gamepad", "Missed frame margin", "How much more time Low latency keeps free after a frame misses the screen's refresh.",
+			menu, "bananafront_lowlat_miss", { "1 ms", "2 ms" }, { "1", "2" });
+		items.back().hints = { "Small steps: the buttons stay fresher, but it can take a few misses to settle.", "Bigger steps: it settles after fewer misses." };
 		// (BananaFront's --runahead: each refresh the game's frame, then n more run with the same buttons and undone, the
 		// last one shown; run-bananafront. A system's own and a game's own too: bananafront_runahead.<system>,
 		// ra-per-game-runahead.conf)

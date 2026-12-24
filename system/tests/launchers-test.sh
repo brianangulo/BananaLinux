@@ -1057,6 +1057,20 @@ ra_t() {  # ra_t <game's> <system's> <all systems'>
 check "$(ra_t '' '' 0)/$(ra_t '' '' 1)/$(ra_t '' 2 1)/$(ra_t 1 2 0)/$(ra_t 0 2 2)/$(ra_t '' '' 7)" "/1/2/1//" \
     "all off: none; all 1; the system's 2 over it; the game's 1 over that; the game's off; an odd value: none"
 check "$(BANANA_SYSTEM= sh -c "$(sed -n '/^runahead_frames() {/,/^}/p' "$L/run-bananafront"); pg() { :; }; setting() { case \$1 in bananafront_runahead) echo 2 ;; esac; }; runahead_frames")" "2" "no system: all systems' value"
+echo "run-bananafront: Low latency and its settings"
+fn "$L/run-bananafront" lowlat_args
+ll_t() {  # ll_t <bananafront_lowlat> <_shader> <_margin> <_miss>: the flags, on one line
+    (A1=$1 A2=$2 A3=$3 A4=$4
+     setting() { case $1 in bananafront_lowlat) printf '%s' "$A1" ;; bananafront_lowlat_shader) printf '%s' "$A2" ;;
+         bananafront_lowlat_margin) printf '%s' "$A3" ;; bananafront_lowlat_miss) printf '%s' "$A4" ;; esac; }
+     unset BANANAFRONT_LOWLAT_SET; lowlat_args | tr '\n' ' ')
+}
+check "$(ll_t on on 3 2)" "--lowlat --lowlat-shader --lowlat-margin 3 --lowlat-miss 2 " "the image's settings: all four"
+check "$(ll_t off on 1 1)" "" "Low latency off: none of them"
+check "$(ll_t on off 1 1)" "--lowlat --lowlat-margin 1 --lowlat-miss 1 " "with a shader off, 1 ms and 1 ms"
+check "$(ll_t '' '' '' '')" "--lowlat --lowlat-shader " "no lines: on, with a shader, BananaFront's own margins"
+check "$(ll_t on on 7 3)" "--lowlat --lowlat-shader " "odd margins: BananaFront's own"
+check "$(grep -c '^bananafront_lowlat_shader = on$\|^bananafront_lowlat_margin = 3$\|^bananafront_lowlat_miss = 2$' "$R/system/rootfs/etc/banana/settings.conf")" "3" "the image's template has the three"
 echo "run-bananafront: the panel at the game's rate for the C64 on the RG DS Plus only"
 fn "$L/run-bananafront" match_rate
 printf 'Anbernic RG DS Plus\0' > "$T/model-plus"; printf 'Anbernic RG DS\0' > "$T/model-rgds"

@@ -42,6 +42,9 @@ namespace banana
 		const char* const FRONTEND[] = { "auto", "bananafront", "retroarch", nullptr };
 		// Other systems > Run-ahead: frames BananaFront runs ahead (run-bananafront's --runahead)
 		const char* const RUNAHEAD[] = { "0", "1", "2", nullptr };
+		// Other systems > Low latency margin, Missed frame margin: ms (run-bananafront's --lowlat-margin, --lowlat-miss)
+		const char* const LOWLAT_MARGIN[] = { "1", "2", "3", nullptr };
+		const char* const LOWLAT_MISS[] = { "1", "2", nullptr };
 		const char* const NDS[] = { "superdrastic", "bananads", nullptr };
 		const char* const PANEL[] = { "panel", "off", nullptr };
 		const char* const PANEL_THEME[] = { "theme", "dark", nullptr };
@@ -104,6 +107,9 @@ namespace banana
 			{ "ra_frontend", "auto", ENUM, FRONTEND, 0, 0, true },
 			{ "bananafront_cpugov", "off", ENUM, ON_OFF, 0, 0, true },
 			{ "bananafront_lowlat", "on", ENUM, ON_OFF, 0, 0, true },
+			{ "bananafront_lowlat_shader", "on", ENUM, ON_OFF, 0, 0, true },
+			{ "bananafront_lowlat_margin", "3", ENUM, LOWLAT_MARGIN, 0, 0, true },
+			{ "bananafront_lowlat_miss", "2", ENUM, LOWLAT_MISS, 0, 0, true },
 			// (for each system too: bananafront_runahead.gba... No line: the general value)
 			{ "bananafront_runahead", "0", ENUM, RUNAHEAD, 0, 0, true, true },
 			// (these two for each system too, Other systems > the system: ra_shader.gba... No line: the general value)

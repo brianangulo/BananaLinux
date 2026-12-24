@@ -336,10 +336,14 @@ nothing more, in the same files, so a game goes on in either:
   instead (performance governor + `scaling_max_freq`, per game, remembered in `/data/bananafront/cpugov`).
 - **Slow frames:** a frame that misses its refresh is caught up (run with its picture not shown) in the same refresh
   when two fit, else while the next flip waits, so the sound never loses a frame to it.
-- **Low latency** (`bananafront_lowlat = on`, the default; `--lowlat`): each frame starts as late as it still makes
-  its refresh, so the buttons are read later (GBC 16.7 -> 7.5 ms from the read to the picture). With a shader too:
-  the shader pass's GPU fence is kept until its flip, and the time from the frame's end to the fence's signal goes
-  into the budget (a decaying maximum); a late flip widens it as before. Off while fast-forwarding.
+- **Low latency** (Settings > Other systems > Low latency, `bananafront_lowlat = on`, the default; `--lowlat`): each
+  frame starts as late as it still makes its refresh, so the buttons are read later (GBC 16.7 -> 7.5 ms from the read
+  to the picture). The budget is the frame's own time x 1.3 plus **Low latency margin** (`bananafront_lowlat_margin`
+  1/2/3 ms, default 3; `--lowlat-margin`); a late frame or a flip that misses its refresh adds **Missed frame margin**
+  (`bananafront_lowlat_miss` 1/2 ms, default 2; `--lowlat-miss`) at once, and it shrinks back slowly. **Low latency
+  with a shader** (`bananafront_lowlat_shader`, default on; `--lowlat-shader`) keeps it on while a shader is: the
+  GPU's pass isn't measured, a missed refresh widens the budget for it. Off: low latency stops while a shader is on.
+  Off while fast-forwarding.
 - **Run-ahead** (Settings > Other systems > Run-ahead, `bananafront_runahead` 0/1/2; a system's own
   `bananafront_runahead.<system>` on its page, a game's own in `ra-per-game-runahead.conf`; `--runahead n`): each
   refresh the real frame runs with its sound and RetroAchievements, the state is saved, n frames more run with the
