@@ -10,7 +10,7 @@
 
 # Frames end at VBlank (core.frame_at_vblank, melonDS patch 0440): b735f96 and two commits, on the fork's
 # bananads/frame-at-vblank (brianangulo/SuperDrastic#1) until Bananalinux/SuperDrastic has them
-BANANADS_VERSION = debe92a7c4d9fb11b95a96daba29dfcdc610083c
+BANANADS_VERSION = 6936928d84542455b404e1bfc83d4a055579cc5d
 BANANADS_SITE = https://github.com/brianangulo/SuperDrastic.git
 BANANADS_SITE_METHOD = git
 BANANADS_SUBDIR = bananads
