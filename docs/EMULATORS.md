@@ -336,6 +336,17 @@ nothing more, in the same files, so a game goes on in either:
   instead (performance governor + `scaling_max_freq`, per game, remembered in `/data/bananafront/cpugov`).
 - **Slow frames:** a frame that misses its refresh is caught up (run with its picture not shown) in the same refresh
   when two fit, else while the next flip waits, so the sound never loses a frame to it.
+- **Low latency** (`bananafront_lowlat = on`, the default; `--lowlat`): each frame starts as late as it still makes
+  its refresh, so the buttons are read later (GBC 16.7 -> 7.5 ms from the read to the picture). With a shader too:
+  the shader pass's GPU fence is kept until its flip, and the time from the frame's end to the fence's signal goes
+  into the budget (a decaying maximum); a late flip widens it as before. Off while fast-forwarding.
+- **Run-ahead** (Settings > Other systems > Run-ahead, `bananafront_runahead` 0/1/2; a system's own
+  `bananafront_runahead.<system>` on its page, a game's own in `ra-per-game-runahead.conf`; `--runahead n`): each
+  refresh the real frame runs with its sound and RetroAchievements, the state is saved, n frames more run with the
+  same buttons and no sound (the last one's picture shown), and the state is loaded back. The picture answers a
+  press n frames sooner; the game's own timeline is the real frames'. Off while fast-forwarding and on catch-up
+  frames; a core whose state fails turns it off, and more than 1 refresh in 20 late over 5 s takes a frame off it
+  (both in the log, with the average save and load time at quit). RetroArch's own run-ahead stays off.
 - Logs: `/data/banana/logs/bananafront.log` (a stats line every 10 s with `BANANAFRONT_STATS=<file>`).
 
 ## Commodore 64 and ZX Spectrum

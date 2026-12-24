@@ -1046,6 +1046,17 @@ floorless=$(awk 'function flush() { if ((run ~ / fbneo / || run ~ /run-ps1/) && 
     "$R/system/rootfs/etc/banana/systems.conf")
 check "$floorless" "" "no FinalBurn Neo or PS1 system on a profile without the floor"
 check "$(grep -c '^run = .* fbneo \|^run = .*run-ps1' "$R/system/rootfs/etc/banana/systems.conf")" "6" "...of the six there are (arcade, Neo Geo, CPS-1, CPS-2, CPS-3, PS1)"
+echo "run-bananafront: Run-ahead, the game's own over the system's over all systems'"
+fn "$L/run-bananafront" runahead_frames
+ra_t() {  # ra_t <game's> <system's> <all systems'>
+    (G=$1 S2=$2 S3=$3
+     pg() { printf '%s' "$G"; }
+     setting() { case $1 in bananafront_runahead.gba) printf '%s' "$S2" ;; bananafront_runahead) printf '%s' "$S3" ;; esac; }
+     BANANA_SYSTEM=gba runahead_frames)
+}
+check "$(ra_t '' '' 0)/$(ra_t '' '' 1)/$(ra_t '' 2 1)/$(ra_t 1 2 0)/$(ra_t 0 2 2)/$(ra_t '' '' 7)" "/1/2/1//" \
+    "all off: none; all 1; the system's 2 over it; the game's 1 over that; the game's off; an odd value: none"
+check "$(BANANA_SYSTEM= sh -c "$(sed -n '/^runahead_frames() {/,/^}/p' "$L/run-bananafront"); pg() { :; }; setting() { case \$1 in bananafront_runahead) echo 2 ;; esac; }; runahead_frames")" "2" "no system: all systems' value"
 echo "run-bananafront: the panel at the game's rate for the C64 on the RG DS Plus only"
 fn "$L/run-bananafront" match_rate
 printf 'Anbernic RG DS Plus\0' > "$T/model-plus"; printf 'Anbernic RG DS\0' > "$T/model-rgds"

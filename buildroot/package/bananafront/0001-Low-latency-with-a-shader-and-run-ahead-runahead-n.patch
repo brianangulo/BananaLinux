@@ -1,0 +1,510 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Brian Angulo <bangulo219@gmail.com>
+Date: Thu, 24 Dec 2026 01:31:55 -0600
+Subject: [PATCH] Low latency with a shader, and run-ahead (--runahead n)
+
+--lowlat no longer turns itself off with a shader. The shader pass's GPU
+fence is kept until the flip that shows it, and its signal time (the
+sync_file's fence timestamp) gives the time from the frame's end to the
+GPU being done. A decaying maximum of that is added to the budget, and a
+flip that comes late still widens it as before. Implicit sync gives no
+fence: late flips alone.
+
+--runahead n (0-4; BANANAFRONT_RUNAHEAD): each refresh's frame is run
+with its sound and the frontend's per-frame work (RetroAchievements),
+the state saved, n frames more run with the same buttons and no sound
+(the last one's picture shown), and the state loaded back. The game's
+own timeline is that of the real frames alone. GET_AUDIO_VIDEO_ENABLE
+tells the core which frames want a picture or sound, and allows fast
+savestates. Off while fast-forwarding and on owed catch-up frames. A core
+whose state fails to save or load turns it off (logged); more than 1
+refresh in 20 late over 5 s takes a frame off it. The average save/load
+time is logged at quit.
+
+tests/runahead-test.sh: the picture shown is n frames on from the same
+refresh without run-ahead, the sound is the real frames' alone, and a core
+without states turns it off. The null video driver can write each shown
+picture's first pixel (BANANAFRONT_NULL_FIRST), and the test core can
+refuse states (TESTCORE_NO_STATE).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Makefile               |   1 +
+ src/core.c             |  12 ++++-
+ src/kms.c              |  39 +++++++++++++-
+ src/main.c             | 113 +++++++++++++++++++++++++++++++++++++++--
+ src/video.h            |   3 ++
+ src/video_null.c       |   7 +++
+ tests/runahead-test.sh |  36 +++++++++++++
+ tests/testcore.c       |   3 +-
+ 8 files changed, 204 insertions(+), 10 deletions(-)
+ create mode 100644 tests/runahead-test.sh
+
+diff --git a/Makefile b/Makefile
+index 6440cb7..c0c99fa 100644
+--- a/Makefile
++++ b/Makefile
+@@ -89,6 +89,7 @@ test: build/host/test_unit build/host/test_cpugov build/host/test_gpufloor build
+ 	./build/host/test_gpufloor
+ 	ASAN_OPTIONS=detect_leaks=0 BANANA_RNDS_FONTS=$(BANANA_RNDS_FONTS) ./build/host/test_menu_cjk; r=$$?; [ $$r = 0 ] || [ $$r = 77 ]
+ 	tests/core-test.sh
++	tests/runahead-test.sh
+ 	tests/keyboard-test.sh; r=$$?; [ $$r = 0 ] || [ $$r = 77 ]
+ 
+ # the shared companion code: the copies in src/third_party/bcomp follow ~/banana-emu/common/companion
+diff --git a/src/core.c b/src/core.c
+index 8e25fbd..5ce6e2c 100644
+--- a/src/core.c
++++ b/src/core.c
+@@ -25,6 +25,9 @@ const char* bf_env_save_dir = "/data/saves";
+ const char* bf_env_username = "Banana";
+ unsigned bf_env_language = RETRO_LANGUAGE_ENGLISH;
+ bool bf_env_fastforward = false;
++// run-ahead (main.c): GET_AUDIO_VIDEO_ENABLE's answer, and the frames ahead's sound dropped
++int bf_env_av_enable = 3;
++bool bf_env_audio_drop = false;
+ 
+ // ---- options -----------------------------------------------------------------------------------------------------
+ typedef struct {
+@@ -268,7 +271,9 @@ static bool environment(unsigned cmd, void* data)
+         g_core.av = *(const struct retro_system_av_info*)data;
+         g_core.av_changed = true;
+         return true;
+-    case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE: *(int*)data = 3; return true;  // video and audio wanted
++    // video and audio wanted (3), but for run-ahead's frames (main.c): the real frame's picture isn't, the frames ahead
++    // have no sound, and their states may be the core's fast ones (RETRO_AV_ENABLE_FAST_SAVESTATES, as RetroArch)
++    case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE: *(int*)data = bf_env_av_enable; return true;
+     case RETRO_ENVIRONMENT_GET_FASTFORWARDING: *(bool*)data = bf_env_fastforward; return true;
+     case RETRO_ENVIRONMENT_GET_TARGET_REFRESH_RATE: *(float*)data = 60.0f; return true;
+     case RETRO_ENVIRONMENT_GET_MESSAGE_INTERFACE_VERSION: *(unsigned*)data = 1; return true;
+@@ -315,9 +320,12 @@ static bool environment(unsigned cmd, void* data)
+ 
+ static void audio_sample(int16_t l, int16_t r)
+ {
++    if (bf_env_audio_drop) return;
+     int16_t s[2] = { l, r };
+     bf_audio_batch(s, 1);
+ }
++// (run-ahead's frames ahead: their sound is dropped, not muted - bf_audio_mute also throws away the real frame's)
++static size_t audio_batch(const int16_t* data, size_t frames) { return bf_env_audio_drop ? frames : bf_audio_batch(data, frames); }
+ 
+ // ---- loading -----------------------------------------------------------------------------------------------------
+ 
+@@ -338,7 +346,7 @@ bool bf_core_open(const char* so)
+     g_core.set_environment(environment);
+     g_core.set_video_refresh((retro_video_refresh_t)bf_video_frame);
+     g_core.set_audio_sample(audio_sample);
+-    g_core.set_audio_sample_batch(bf_audio_batch);
++    g_core.set_audio_sample_batch(audio_batch);
+     g_core.set_input_poll(bf_input_poll);
+     g_core.set_input_state(bf_input_state);
+     g_core.init();
+diff --git a/src/kms.c b/src/kms.c
+index 666cef5..19c07e1 100644
+--- a/src/kms.c
++++ b/src/kms.c
+@@ -19,6 +19,7 @@
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
++#include <linux/sync_file.h>
+ #include <drm_fourcc.h>
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
+@@ -82,8 +83,12 @@ static struct {
+     uint8_t* cpu_src;  // !hw: the core's picture, scaled into the buffer at commit
+     int cpu_pitch;
+     double last_flip;
++    // the shader pass of the commit in flight: its GPU fence (a copy, kept until the flip) and when the GPU finished
++    // the last shown one (bf_now_ms clock; 0: not known), for low latency's budget (main.c)
++    int gpu_fence;
++    double gpu_done;
+ } K = { .fd = -1, .shown = -1, .pending = -1, .drawing = -1, .canvas_shown = -1, .out_shown = -1, .out_pending = -1,
+-        .ov_pub = -1, .ov_scan = -1, .ov_prev = -1 };
++        .ov_pub = -1, .ov_scan = -1, .ov_prev = -1, .gpu_fence = -1 };
+ 
+ static uint32_t prop(uint32_t obj, uint32_t type, const char* name)
+ {
+@@ -563,7 +568,12 @@ bool bf_video_commit(bool dupe)
+                             (int)K.out[o].w, (int)K.out[o].h, (int)K.out[o].pitch, K.gen + (uint64_t)o + 101, !K.p_infence && !implicit_sync)) {
+                 bf_log("kms: the shader failed: off");
+                 K.shader = false;
+-            } else if (K.p_infence && !implicit_sync) fence = shader_fence();
++            } else if (K.p_infence && !implicit_sync) {
++                fence = shader_fence();
++                // (kept to read when the pass ended once the flip is in: low latency counts it in its budget)
++                if (K.gpu_fence >= 0) close(K.gpu_fence);
++                K.gpu_fence = fence >= 0 ? dup(fence) : -1;
++            }
+             else if (implicit_sync) shader_flush();  // (the display waits on the buffer's own fences: dma-buf implicit sync)
+         }
+         K.out_pending = o;
+@@ -590,9 +600,32 @@ bool bf_video_commit(bool dupe)
+     return true;
+ }
+ 
++// when a sync_file's fences signalled (the latest of them), bf_now_ms clock; 0 if it hasn't or the kernel doesn't say.
++// The dma-fence timestamps are ktime_get(), CLOCK_MONOTONIC as bf_now_ms.
++static double fence_done_ms(int fd)
++{
++    struct sync_fence_info fi[4];
++    struct sync_file_info info;
++    memset(fi, 0, sizeof fi);
++    memset(&info, 0, sizeof info);
++    info.num_fences = 4;
++    info.sync_fence_info = (uint64_t)(uintptr_t)fi;
++    if (ioctl(fd, SYNC_IOC_FILE_INFO, &info) < 0 || info.status != 1) return 0;
++    uint64_t ts = 0;
++    for (unsigned i = 0; i < info.num_fences && i < 4; i++)
++        if (fi[i].timestamp_ns > ts) ts = fi[i].timestamp_ns;
++    return ts / 1e6;
++}
++
+ static void on_flip(int fd, unsigned seq, unsigned sec, unsigned usec, void* data)
+ {
+     (void)fd; (void)seq; (void)sec; (void)usec; (void)data;
++    // the shown frame's shader pass: when its GPU work ended (the display waited for that fence before the latch)
++    if (K.gpu_fence >= 0 && K.out_pending >= 0) {
++        K.gpu_done = fence_done_ms(K.gpu_fence);
++        close(K.gpu_fence);
++        K.gpu_fence = -1;
++    }
+     K.shown = K.pending;
+     K.pending = -1;
+     if (K.out_pending >= 0) { K.out_shown = K.out_pending; K.out_pending = -1; }
+@@ -608,6 +641,7 @@ void bf_video_events(void)
+ bool bf_video_flip_pending(void) { return K.pending >= 0; }
+ int bf_video_fd(void) { return K.fd; }
+ double bf_video_last_flip_ms(void) { return K.last_flip; }
++double bf_video_gpu_done_ms(void) { const double t = K.gpu_done; K.gpu_done = 0; return t; }
+ 
+ double bf_video_refresh(void)
+ {
+@@ -812,6 +846,7 @@ void bf_video_close(void)
+ {
+     if (K.fd < 0) return;
+     while (K.pending >= 0) bf_video_events();
++    if (K.gpu_fence >= 0) { close(K.gpu_fence); K.gpu_fence = -1; }
+     // the panel's own mode back (bf_video_match_rate), before the lease goes back to banana-ui, which only flips
+     if (K.mode0_blob && K.mode0.vtotal) {
+         drmModeAtomicReq* r = drmModeAtomicAlloc();
+diff --git a/src/main.c b/src/main.c
+index d839c4c..dac6221 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -19,6 +19,9 @@
+ //     --stats <file>        a line of numbers every 10 s, and a summary at the end
+ //     --shader <name>       a GPU shader pass (<name>.frag in DSFLIP_SHADER_DIR: zfast-lcd, zfast-crt, sharp-bilinear...)
+ //     --lowlat              each frame started as late as it can be (fresher input): the frame delay found by itself
++//                           (with a shader too: the GPU pass's time, from its fence, is in the budget)
++//     --runahead <n>        run-ahead: each refresh, n frames more run with the same buttons and undone (a state
++//                           saved and loaded): the picture shown is n frames ahead, the game's own lag n frames less
+ //     --border <png> --border-rect x,y,w,h   the screen border (panel-sized PNG with a hole) and the picture's place
+ //     --cpugov              BananaFront's own clock governor (cpugov.c) instead of the system's profile
+ #define _GNU_SOURCE
+@@ -53,6 +56,8 @@ __attribute__((weak)) bool bf_menu_run_pending(void) { return false; }
+ extern const char* bf_env_system_dir;
+ extern const char* bf_env_save_dir;
+ extern bool bf_env_fastforward;
++extern int bf_env_av_enable;
++extern bool bf_env_audio_drop;
+ 
+ static struct {
+     const char* core;
+@@ -69,6 +74,7 @@ static struct {
+     int screen;
+     enum bf_scale scale;
+     bool resume_load, resume_save, cpugov, lowlat;
++    int runahead;
+     const char* shader;
+     const char* border;
+     int brect[4];
+@@ -619,7 +625,7 @@ static bool parse_args(int argc, char** argv)
+         { "system", 1, 0, 's' }, { "saves", 1, 0, 'S' }, { "save-dir", 1, 0, 'D' }, { "states", 1, 0, 'T' },
+         { "shots", 1, 0, 'P' }, { "bios", 1, 0, 'B' }, { "config", 1, 0, 'C' }, { "screen", 1, 0, 'n' },
+         { "scale", 1, 0, 'z' }, { "audio-device", 1, 0, 'a' }, { "audio-latency", 1, 0, 'l' },
+-        { "resume-load", 0, 0, 'r' }, { "cpugov", 0, 0, 'g' }, { "lowlat", 0, 0, 'L' }, { "shader", 1, 0, 'H' }, { "border", 1, 0, 'O' }, { "border-rect", 1, 0, 'Q' }, { "resume-save", 0, 0, 'R' }, { "frames", 1, 0, 'f' }, { "stats", 1, 0, 'x' },
++        { "resume-load", 0, 0, 'r' }, { "cpugov", 0, 0, 'g' }, { "lowlat", 0, 0, 'L' }, { "shader", 1, 0, 'H' }, { "border", 1, 0, 'O' }, { "border-rect", 1, 0, 'Q' }, { "resume-save", 0, 0, 'R' }, { "frames", 1, 0, 'f' }, { "stats", 1, 0, 'x' }, { "runahead", 1, 0, 'N' },
+         { "help", 0, 0, 'h' }, { 0, 0, 0, 0 } };
+     int c;
+     while ((c = getopt_long(argc, argv, "", o, NULL)) != -1) {
+@@ -644,6 +650,7 @@ static bool parse_args(int argc, char** argv)
+         case 'R': A.resume_save = true; break;
+         case 'f': A.frames = atol(optarg); break;
+         case 'x': A.stats = optarg; break;
++        case 'N': A.runahead = atoi(optarg); break;
+         default: usage(); return false;
+         }
+     }
+@@ -665,6 +672,77 @@ static bool catchup_fits(double refresh, double frame_ms)
+     return start_next + frame_ms + 1.5 < next_vbl + p;
+ }
+ 
++// ---- run-ahead ---------------------------------------------------------------------------------------------------
++// --runahead n: each refresh's frame is run with the buttons read for it (its sound kept, the frontend's per-frame
++// work - RetroAchievements - done on it), the game's state saved, n frames more run with the same buttons (no
++// sound; the last one's picture is the one shown), and the state loaded back. The game goes on from the real frame
++// alone, so its timeline is the one without run-ahead; what shows is n frames on, which takes off n of the frames
++// a game waits between reading a press and drawing what it does (most wait one or two). The cost is n + 1 frames
++// and a save and a load a refresh: cheap for the 8- and 16-bit cores. A core whose states fail turns it off, and
++// late frames turn it down (ra_check).
++static int ra_n;                  // frames ahead now (A.runahead, less what didn't fit)
++static void* ra_buf;
++static size_t ra_cap;
++static unsigned ra_win, ra_late;  // refreshes in the window, and the late ones among them
++static double ra_save_ms, ra_load_ms;
++static unsigned long long ra_done;
++
++static void ra_off(const char* why)
++{
++    bf_log("run-ahead: off (%s)", why);
++    ra_n = 0;
++}
++
++static void run_frame_ahead(int n)
++{
++    bf_env_av_enable = 2;  // the real frame: its sound; its picture isn't needed (the last frame ahead draws one)
++    g_core.run();
++    frontend_core_frame();
++    const size_t sz = g_core.serialize_size();
++    if (sz > ra_cap) {
++        void* b = realloc(ra_buf, sz);
++        if (!b) { bf_env_av_enable = 3; ra_off("no memory for the state"); return; }
++        ra_buf = b;
++        ra_cap = sz;
++    }
++    double t = bf_now_ms();
++    bf_env_av_enable = 3 | 4;  // (RETRO_AV_ENABLE_FAST_SAVESTATES: a state only this process reads back)
++    if (!sz || !g_core.serialize(ra_buf, sz)) {
++        bf_env_av_enable = 3;
++        ra_off("the core's state can't be saved");
++        return;
++    }
++    ra_save_ms += bf_now_ms() - t;
++    bf_env_audio_drop = true;
++    for (int i = 0; i < n; i++) {
++        bf_env_av_enable = i == n - 1 ? 1 | 8 : 8;  // (8: RETRO_AV_ENABLE_HARD_DISABLE_AUDIO; the last one draws)
++        g_core.run();
++    }
++    bf_env_audio_drop = false;
++    t = bf_now_ms();
++    bf_env_av_enable = 3 | 4;
++    const bool ok = g_core.unserialize(ra_buf, sz);
++    bf_env_av_enable = 3;
++    ra_load_ms += bf_now_ms() - t;
++    ra_done++;
++    // (a state that doesn't load back leaves the game n frames on: said, and not tried again)
++    if (!ok) ra_off("the core's state can't be loaded back: the game is now a few frames on");
++}
++
++// 5 s at a time: more than 1 refresh in 20 late with run-ahead on takes a frame off it (a heavy scene, a slow core)
++static void ra_check(bool late)
++{
++    if (!ra_n) return;
++    ra_win++;
++    if (late) ra_late++;
++    if (ra_win < 300) return;
++    if (ra_late * 20 > ra_win) {
++        ra_n--;
++        bf_log("run-ahead: %u of %u refreshes late, now %d frame%s ahead", ra_late, ra_win, ra_n, ra_n == 1 ? "" : "s");
++    }
++    ra_win = ra_late = 0;
++}
++
+ int main(int argc, char** argv)
+ {
+     if (!parse_args(argc, argv)) return 2;
+@@ -715,6 +793,9 @@ int main(int argc, char** argv)
+     bf_audio_set_rate(g_core.av.timing.sample_rate, fps, refresh, locked);
+     bf_input_open(on_button);
+     if (getenv("BANANAFRONT_LOWLAT") && atoi(getenv("BANANAFRONT_LOWLAT"))) A.lowlat = true;
++    if (getenv("BANANAFRONT_RUNAHEAD")) A.runahead = atoi(getenv("BANANAFRONT_RUNAHEAD"));
++    ra_n = A.runahead < 0 ? 0 : A.runahead > 4 ? 4 : A.runahead;
++    if (ra_n) bf_log("run-ahead: %d frame%s (a state of %zu bytes)", ra_n, ra_n == 1 ? "" : "s", g_core.serialize_size());
+     if (A.cpugov || (getenv("BANANAFRONT_CPUGOV") && atoi(getenv("BANANAFRONT_CPUGOV")))) bf_cpugov_start(g_paths.game, refresh);
+     else if (!getenv("BANANAFRONT_FLOOR") || atoi(getenv("BANANAFRONT_FLOOR"))) bf_cpugov_start_floor(refresh);  // (the default)
+ 
+@@ -743,6 +824,9 @@ int main(int argc, char** argv)
+     double owed_since = 0;
+     int last_frame_late = 0;  // (the last frame missed its refresh itself: not the GPU's doing)
+     double last_frame_ms = 1000.0 / refresh;  // a core frame's time, smoothed
++    // --lowlat with a shader: from a frame's end to its GPU pass done (the commit, the pass's submission, the GPU),
++    // a decaying maximum the budget adds; frame_end: the committed frame's end, for the flip that shows it
++    double ll_gpu = 0, frame_end = 0;
+     // fast-forward: how much of a refresh the frames may take before the commit. 80 % with no shader; with one, the GPU's
+     // pass comes after the commit and before the latch, and at 80 % it missed every refresh (flips at 30 Hz: RG DS
+     // sharp-bilinear 220 fps fast-forward vs 780 without; tester, 0.5.1 dev). So it adapts: a flip a refresh late takes
+@@ -764,8 +848,9 @@ int main(int argc, char** argv)
+         // low latency (--lowlat): the frame starts as late as it can and still make the next refresh, so the
+         // buttons it reads are that much fresher (RetroArch's frame delay, set by itself from the frames' times)
+         int timeout = can_run ? 0 : (paused ? 50 : 100);
+-        // (with a shader the GPU's pass sits between the frame and the flip, unseen by the frame's own time: off)
+-        const bool ll = A.lowlat && !ff && !bf_video_shader_name()[0] && !owed;
++        // (with a shader the GPU's pass sits between the frame and the flip: its time, from its fence, is in the
++        // budget (ll_gpu), and a flip that comes late widens it, as for a slow frame)
++        const bool ll = A.lowlat && !ff && !owed;
+         if (can_run && ll) {
+             const double wake = bf_video_last_flip_ms() + 1000.0 / refresh - ll_budget;
+             const double now = bf_now_ms();
+@@ -778,6 +863,14 @@ int main(int argc, char** argv)
+             if (vfd >= 0 && (pf[0].revents & POLLIN)) {
+                 bf_video_events();
+                 const double t = bf_video_last_flip_ms();
++                {
++                    const double gd = bf_video_gpu_done_ms();
++                    if (gd > frame_end && frame_end > 0 && gd - frame_end < 1000.0 / refresh) {
++                        const double g = gd - frame_end;
++                        if (g > ll_gpu) ll_gpu = g;
++                        else ll_gpu -= (ll_gpu - g) * 0.01;
++                    }
++                }
+                 if (S.flip_prev > 0 && t - S.flip_prev < 100) { S.flip_sum += t - S.flip_prev; S.flip_n++; }
+                 // a refresh (or two) went by with no new frame (a slow frame): those frames are owed and run in the
+                 // next refresh, only the last shown, so the game keeps its speed and the sound its flow (with one
+@@ -870,7 +963,10 @@ int main(int argc, char** argv)
+             nrun = 0;
+             do { g_core.run(); frontend_core_frame(); nrun++; } while (bf_now_ms() - t0 < budget && nrun < 16);
+         } else
+-            for (int i = 0; i < nrun; i++) { g_core.run(); frontend_core_frame(); }
++            for (int i = 0; i < nrun; i++) {
++                if (i == nrun - 1 && ra_n > 0) run_frame_ahead(ra_n);  // (the shown one: run-ahead's)
++                else { g_core.run(); frontend_core_frame(); }
++            }
+         const double t1 = bf_now_ms();
+         frames_run += nrun;
+         S.frames += nrun;
+@@ -881,6 +977,7 @@ int main(int argc, char** argv)
+         const bool late = since_flip > 1000.0 / refresh && since_flip < 100;
+         if (late) S.late++;
+         last_frame_late = late;
++        if (!ff && nrun) ra_check(late);
+         // the input's age when the picture starts to show: from the read to the next refresh
+         if (bf_video_last_flip_ms() > 0) {
+             S.lat_sum += bf_video_last_flip_ms() + 1000.0 / refresh * (late ? 2 : 1) - input_at;
+@@ -890,7 +987,8 @@ int main(int argc, char** argv)
+             // the budget: the slowest recent frame and 3 ms for the commit to land before the panel latches it;
+             // a late frame adds 2 ms at once, and it shrinks back slowly
+             if (late) ll_budget += 2.0;
+-            const double want = (t1 - t0) * 1.3 + 3.0;
++            if (!bf_video_shader_name()[0]) ll_gpu = 0;  // (Quick settings can switch the shader off)
++            const double want = (t1 - t0) * 1.3 + 3.0 + ll_gpu * 1.2;
+             if (want > ll_budget) ll_budget = want;
+             else ll_budget -= (ll_budget - want) * 0.01;
+             const double cap = 1000.0 / refresh - 1.0;
+@@ -918,6 +1016,7 @@ int main(int argc, char** argv)
+         // the flip event asks for the next frame; a commit that failed (a lease taken back?) waits a refresh instead
+         const double tc = bf_now_ms();
+         want_frame = !bf_video_commit(!frame_new);
++        if (!want_frame) frame_end = t1;
+         S.commit_ms += bf_now_ms() - tc;
+         S.fe_ms += bf_now_ms() - tf;
+         if (want_frame) usleep((useconds_t)(1e6 / refresh));
+@@ -939,6 +1038,10 @@ int main(int argc, char** argv)
+     bf_audio_close();
+     bf_video_close();
+     bf_core_close();
++    if (ra_done)
++        bf_log("run-ahead: %llu refreshes, %.2f ms to save and %.2f ms to load a state on average", ra_done,
++               ra_save_ms / ra_done, ra_load_ms / ra_done);
++    free(ra_buf);
+     bf_log("quit after %llu frames", (unsigned long long)frames_run);
+     return 0;
+ }
+diff --git a/src/video.h b/src/video.h
+index 748bfb3..026ee09 100644
+--- a/src/video.h
++++ b/src/video.h
+@@ -27,6 +27,9 @@ int bf_video_size(int* w, int* h);  // the panel
+ // the last frame shown, as XRGB8888 (for thumbnails, screenshots): malloc'd, w x h; NULL if none
+ uint32_t* bf_video_grab(int* w, int* h);
+ double bf_video_last_flip_ms(void);  // when the last flip happened (bf_now_ms clock)
++// when the GPU finished the shader pass of the frame the last flip showed (bf_now_ms clock), once; 0: no shader pass,
++// or no fence to tell (implicit sync): low latency then goes by late flips alone
++double bf_video_gpu_done_ms(void);
+ // the in-game menu's canvas (a panel-sized XRGB8888 buffer on the panel instead of the game; -1 none)
+ int bf_video_canvas(uint32_t** px, int* pitch, int* w, int* h);
+ void bf_video_canvas_show(int k);
+diff --git a/src/video_null.c b/src/video_null.c
+index c4d936f..813df41 100644
+--- a/src/video_null.c
++++ b/src/video_null.c
+@@ -55,6 +55,12 @@ bool bf_video_commit(bool dupe)
+     if (!dupe && buf) {
+         // FNV-1a over the visible picture: two builds that draw the same give the same hash
+         for (size_t i = 0; i < (size_t)pitch_ * H; i++) { hash ^= buf[i]; hash *= 1099511628211ull; }
++        // BANANAFRONT_NULL_FIRST=<file>: each shown picture's first pixel, a line each (tests/runahead-test.sh: the
++        // test core draws its frame number there)
++        static FILE* first;
++        static bool first_tried;
++        if (!first_tried) { first_tried = true; const char* f = getenv("BANANAFRONT_NULL_FIRST"); if (f) first = fopen(f, "w"); }
++        if (first) { fprintf(first, "%u\n", bpp == 4 ? *(const uint32_t*)buf : *(const uint16_t*)buf); fflush(first); }
+     }
+     frames++;
+     pending = true;
+@@ -63,6 +69,7 @@ bool bf_video_commit(bool dupe)
+ }
+ 
+ bool bf_video_flip_pending(void) { return pending; }
++double bf_video_gpu_done_ms(void) { return 0; }  // (no GPU)
+ int bf_video_fd(void) { return tfd; }
+ void bf_video_events(void)
+ {
+diff --git a/tests/runahead-test.sh b/tests/runahead-test.sh
+new file mode 100644
+index 0000000..93fdfb2
+--- /dev/null
++++ b/tests/runahead-test.sh
+@@ -0,0 +1,36 @@
++#!/bin/bash
++# runahead-test.sh: --runahead n shows each refresh the picture n frames on, while the game itself goes on from the
++# real frames alone (its sound and its frame count those of a run without it); a core whose states fail turns it
++# off and the game runs on. With tests/testcore.c, which draws its frame number in the first pixel (make test).
++set -u
++cd "$(dirname "$0")/.."
++T=$(mktemp -d "${TMPDIR:-/tmp}/bf-ra.XXXXXX"); trap 'rm -rf "$T"' EXIT
++echo x > "$T/game.tst"
++f=0
++run() {  # run <name> <args...>: 120 frames, as fast as it goes
++    local n=$1; shift
++    BANANAFRONT_NULL_HZ=0 BANANAFRONT_NULL_FIRST="$T/$n.first" ASAN_OPTIONS=detect_leaks=0 BANANAFRONT_INPUT=/dev/null \
++        ./build/host/bananafront --saves "$T/s" --states "$T/st" --shots "$T/sh" --config "$T/c" --frames 120 "$@" \
++        build/host/testcore.so "$T/game.tst" < /dev/null > /dev/null 2> "$T/$n.err"
++}
++run off
++run ra1 --runahead 1
++run ra2 --runahead 2
++for n in off ra1 ra2; do grep -q "quit after 120 frames" "$T/$n.err" || { echo "FAIL $n: $(tail -3 "$T/$n.err")"; f=1; }; done
++# each shown picture n frames on from the same refresh without run-ahead
++for k in 1 2; do
++    if [ -s "$T/off.first" ] && awk -v k=$k 'NR==FNR { a[FNR] = $1; next } { if ($1 != a[FNR] + k) bad++; n++ } END { exit !(n > 100 && !bad) }' \
++        "$T/off.first" "$T/ra$k.first"; then echo "ok   --runahead $k shows $k frame$([ $k = 1 ] || echo s) on"
++    else echo "FAIL --runahead $k: $(paste "$T/off.first" "$T/ra$k.first" | head -4 | tr '\n' ' ')"; f=1; fi
++done
++grep -q "run-ahead: 2 frames" "$T/ra2.err" && grep -q "run-ahead: [0-9]* refreshes" "$T/ra2.err" && echo "ok   said, with its cost" ||
++    { echo "FAIL run-ahead not said: $(grep run-ahead "$T/ra2.err")"; f=1; }
++# the frames ahead have no sound: as many samples as without run-ahead
++a0=$(grep -o "audio: none (null driver), [0-9]* frames" "$T/off.err"); a2=$(grep -o "audio: none (null driver), [0-9]* frames" "$T/ra2.err")
++[ -n "$a0" ] && [ "$a0" = "$a2" ] && echo "ok   the real frames' sound only" || { echo "FAIL sound: '$a0' / '$a2'"; f=1; }
++# a core whose states fail: run-ahead off, said, the game goes on as without it
++TESTCORE_NO_STATE=1 run nostate --runahead 2
++grep -q "run-ahead: off (the core's state can't be saved)" "$T/nostate.err" && grep -q "quit after 120 frames" "$T/nostate.err" &&
++    [ "$(tail -1 "$T/nostate.first")" -le "$(tail -1 "$T/off.first")" ] && echo "ok   a core without states: off" ||
++    { echo "FAIL no states: $(grep run-ahead "$T/nostate.err")"; f=1; }
++exit $f
+diff --git a/tests/testcore.c b/tests/testcore.c
+index f5188f2..ed63b2b 100644
+--- a/tests/testcore.c
++++ b/tests/testcore.c
+@@ -91,7 +91,8 @@ RETRO_API void retro_run(void)
+     audio(s, 800);
+ }
+ RETRO_API size_t retro_serialize_size(void) { return sizeof ram + 4; }
+-RETRO_API bool retro_serialize(void* d, size_t n) { if (n < sizeof ram + 4) return false; memcpy(d, &frame, 4); memcpy((char*)d + 4, ram, sizeof ram); return true; }
++// TESTCORE_NO_STATE: a core whose states fail (run-ahead must turn itself off)
++RETRO_API bool retro_serialize(void* d, size_t n) { if (getenv("TESTCORE_NO_STATE") || n < sizeof ram + 4) return false; memcpy(d, &frame, 4); memcpy((char*)d + 4, ram, sizeof ram); return true; }
+ RETRO_API bool retro_unserialize(const void* d, size_t n) { if (n < sizeof ram + 4) return false; memcpy(&frame, d, 4); memcpy(ram, (const char*)d + 4, sizeof ram); return true; }
+ RETRO_API void retro_cheat_reset(void) {}
+ RETRO_API void retro_cheat_set(unsigned i, bool e, const char* c) { (void)i; (void)e; (void)c; }
+-- 
+2.54.0.windows.1
+

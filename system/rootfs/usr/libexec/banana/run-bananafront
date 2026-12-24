@@ -102,10 +102,23 @@ full) set -- --scale stretch "$@" ;;
 *) [ "$(ra_cfg video_scale_integer)" = true ] && set -- --scale integer "$@" ;;
 esac
 # low latency: each frame started as late as it still makes its refresh (BananaFront measures its own frames), the
-# buttons read that much later: GBC 16.7 -> 7.5 ms from the read to the picture (bananafront_lowlat, on by default)
+# buttons read that much later: GBC 16.7 -> 7.5 ms from the read to the picture (bananafront_lowlat, on by default).
+# With a shader too: the GPU pass's time, from its fence, is in BananaFront's budget
 [ "${BANANAFRONT_LOWLAT_SET:-$(setting bananafront_lowlat)}" != off ] && set -- --lowlat "$@"
 # BananaFront's own clock governor (the lowest clock that keeps every frame on time, per game): bananafront_cpugov
 [ "$(setting bananafront_cpugov)" = on ] && set -- --cpugov "$@"
+# Settings > Other systems > Run-ahead (bananafront_runahead, the system's own bananafront_runahead.<system>, the
+# game's own in ra-per-game-runahead.conf): each refresh n frames more run with the same buttons and undone, the
+# last one shown - the game answers a press n frames sooner. BananaFront turns it off itself for a core whose states
+# fail, and down when the frames stop fitting in a refresh
+runahead_frames() {    # the game's own, else the system's, else all systems'; nothing for off
+    r=$(pg runahead)
+    [ -n "$r" ] || { [ -n "$BANANA_SYSTEM" ] && r=$(setting "bananafront_runahead.$BANANA_SYSTEM"); }
+    [ -n "$r" ] || r=$(setting bananafront_runahead)
+    case $r in 1|2) printf '%s' "$r" ;; esac
+}
+n=$(runahead_frames)
+[ -n "$n" ] && set -- --runahead "$n" "$@"
 # RetroAchievements: the setup's account (banana/accounts.conf, as run-retroarch gives RetroArch): its name, RetroArch's
 # token for it and the password, in the environment only (bananafront takes them out of its own at once); off when
 # RetroArch's cheevos_enable is false (Settings > Other systems > RetroAchievements); hardcore as RetroArch has it

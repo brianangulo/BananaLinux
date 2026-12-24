@@ -40,6 +40,8 @@ namespace banana
 		const char* const SCALE[] = { "default", "fit", "integer", "full", nullptr };
 		const char* const GB_PALETTE[] = { "grey", "green", "pocket", "gbc", "sgb", nullptr };
 		const char* const FRONTEND[] = { "auto", "bananafront", "retroarch", nullptr };
+		// Other systems > Run-ahead: frames BananaFront runs ahead (run-bananafront's --runahead)
+		const char* const RUNAHEAD[] = { "0", "1", "2", nullptr };
 		const char* const NDS[] = { "superdrastic", "bananads", nullptr };
 		const char* const PANEL[] = { "panel", "off", nullptr };
 		const char* const PANEL_THEME[] = { "theme", "dark", nullptr };
@@ -102,6 +104,8 @@ namespace banana
 			{ "ra_frontend", "auto", ENUM, FRONTEND, 0, 0, true },
 			{ "bananafront_cpugov", "off", ENUM, ON_OFF, 0, 0, true },
 			{ "bananafront_lowlat", "on", ENUM, ON_OFF, 0, 0, true },
+			// (for each system too: bananafront_runahead.gba... No line: the general value)
+			{ "bananafront_runahead", "0", ENUM, RUNAHEAD, 0, 0, true, true },
 			// (these two for each system too, Other systems > the system: ra_shader.gba... No line: the general value)
 			{ "ra_shader", "off", ENUM, SHADERS, 0, 0, true, true },
 			{ "ra_border", "off", ENUM, ON_OFF, 0, 0, true, true },

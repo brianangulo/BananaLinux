@@ -795,6 +795,12 @@ namespace banana
 		add(O, "gamepad", "Frontend", "What runs the systems other than the DS, N64 and PlayStation.",
 			menu, "ra_frontend", { "Auto", "BananaFront", "RetroArch" }, { "auto", "bananafront", "retroarch" });
 		items.back().hints = { "BananaFront for the systems tested on it, RetroArch for the rest.", "BananaOS's own: lighter on the battery and quicker to start, with RetroArch's saves and settings.", "Always RetroArch, with its own menu and Core Downloader." };
+		// (BananaFront's --runahead: each refresh the game's frame, then n more run with the same buttons and undone, the
+		// last one shown; run-bananafront. A system's own and a game's own too: bananafront_runahead.<system>,
+		// ra-per-game-runahead.conf)
+		add(O, "gamepad", "Run-ahead", "Shows the game a frame or two ahead, so it answers your buttons sooner. BananaFront's games only (Game Boy, GBA, NES, Super Nintendo, Mega Drive...).",
+			menu, "bananafront_runahead", { "Off", "1 frame", "2 frames" }, { "0", "1", "2" });
+		items.back().hints = { "Off: the picture as the game draws it.", "The picture one frame on from the game, with your buttons: takes off one frame of the game's own delay. For most games.", "Two frames on: for games that wait two frames before they answer a button. Costs more battery, and a quick tap can flicker." };
 		add(O, "gamepad", "Second screen", "What the other screen shows while a game plays.", "", "ra_second", {}, {}, Item::PAGE);
 		add(O, "picture", "Picture & sound", "Shader, screen border, VSync and audio latency for RetroArch games.", "", "ra_picture", {}, {}, Item::PAGE);
 		{
@@ -904,6 +910,9 @@ namespace banana
 					{ "Black around the picture.", "A quiet border in the menu's colours, the picture at a sharp size." });
 				own("picture", "Picture size", "How big this system's games are drawn.", "ra_scale", "ra_scale",
 					{ "Default", "Fit", "Pixel perfect", "Full screen" }, { "default", "fit", "integer", "full" }, SCALE_HINTS);
+				own("gamepad", "Run-ahead", "Shows this system's games a frame or two ahead, so they answer your buttons sooner. When BananaFront runs them.",
+					"bananafront_runahead", "bananafront_runahead", { "Off", "1 frame", "2 frames" }, { "0", "1", "2" },
+					{ "Off: the picture as the game draws it.", "The picture one frame on from the game, with your buttons: takes off one frame of the game's own delay. For most games.", "Two frames on: for games that wait two frames before they answer a button. Costs more battery, and a quick tap can flicker." });
 				// the emulator's own options (ra-coreopts writes them into its options file): no line, the emulator's own
 				if (id == "gba" || id == "gbc")
 				{
@@ -7310,6 +7319,7 @@ namespace banana
 				{ "Shader", "This game's shader", "A look for this game.", "shader", "ra_shader." + system },
 				{ "Screen border", "This game's screen border", "What fills the space around this game's picture.", "border", "ra_border." + system },
 				{ "Picture size", "This game's picture size", "How big this game is drawn.", "scale", "ra_scale." + system },
+				{ "Run-ahead", "This game's run-ahead", "Shows this game a frame or two ahead, so it answers your buttons sooner. When BananaFront runs it.", "runahead", "bananafront_runahead." + system },
 				{ "Colour correction", "This game's colours", "Colours as the handheld's own screen showed them.", "colour", "ra_colour." + system },
 				{ "Game Boy palette", "This game's palette", "The colours of this Game Boy game.", "gb_palette", "ra_gb_palette." + system },
 			};
